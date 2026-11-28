@@ -5,27 +5,67 @@ Date: Sat, 28 Nov 2026 21:20:17 +0000
 Subject: [PATCH] Pack async mob spawn positions
 
 
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 0e22f482e4a690771cbb86f1dd6ded40e1485602..97b2162c4f01a9ad3287cecfade5547e63b8fd14 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -703,7 +703,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             net.minecraft.world.attribute.EnvironmentAttributeReader environmentAttributes = this.asyncSpawnCostSampler.capture();
+             boolean countAllMobsForSpawning = this.level.paperConfig().entities.spawning.countAllMobsForSpawning;
+             try {
+-                List<NaturalSpawner.AsyncSpawnSnapshot> spawnSnapshot = NaturalSpawner.captureAsyncSpawnSnapshot(
++                NaturalSpawner.AsyncSpawnSnapshot spawnSnapshot = NaturalSpawner.captureAsyncSpawnSnapshot(
+                     entities, this.level, environmentAttributes, countAllMobsForSpawning
+                 );
+                 this.spawnCountPending = true;
 diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
-index 3d62518d880de510e0febf34290c768dbe23b7d3..318264631c86c0007ecc1ac29b1dbc890659ff3e 100644
+index 3d62518d880de510e0febf34290c768dbe23b7d3..b4605f4aaca7d4d58247f7f0d213de5c1a66214d 100644
 --- a/net/minecraft/world/level/NaturalSpawner.java
 +++ b/net/minecraft/world/level/NaturalSpawner.java
-@@ -123,13 +123,14 @@ public final class NaturalSpawner {
+@@ -123,13 +123,39 @@ public final class NaturalSpawner {
      }
  
      // Leaf start - Pufferfish - async mob spawning
 -    public record AsyncSpawnSnapshot(BlockPos pos, long chunkKey, MobCategory category, boolean hasCharge, double charge) {}
-+    public record AsyncSpawnSnapshot(long packedPos, long chunkKey, MobCategory category, boolean hasCharge, double charge) {}
++    private static final MobCategory[] MOB_CATEGORIES = MobCategory.values();
++    private static final long[] EMPTY_SPAWN_POSITIONS = new long[0];
++    private static final byte[] EMPTY_SPAWN_CATEGORIES = new byte[0];
++    private static final double[] EMPTY_SPAWN_CHARGES = new double[0];
++
++    // Keep the snapshot in primitive arrays to avoid allocating one record per entity.
++    public static final class AsyncSpawnSnapshot {
++        private long[] packedPositions = EMPTY_SPAWN_POSITIONS;
++        private byte[] categories = EMPTY_SPAWN_CATEGORIES;
++        private double[] charges = EMPTY_SPAWN_CHARGES;
++        private int size;
++
++        private void add(final long packedPos, final MobCategory category, final double charge) {
++            if (this.size == this.packedPositions.length) {
++                int newCapacity = Math.max(16, this.size + (this.size >> 1));
++                this.packedPositions = java.util.Arrays.copyOf(this.packedPositions, newCapacity);
++                this.categories = java.util.Arrays.copyOf(this.categories, newCapacity);
++                this.charges = java.util.Arrays.copyOf(this.charges, newCapacity);
++            }
++
++            this.packedPositions[this.size] = packedPos;
++            this.categories[this.size] = (byte)category.ordinal();
++            this.charges[this.size] = charge;
++            ++this.size;
++        }
++    }
  
      // Capture all mutable entity and world state on the world thread before submitting work.
-     public static List<AsyncSpawnSnapshot> captureAsyncSpawnSnapshot(
+-    public static List<AsyncSpawnSnapshot> captureAsyncSpawnSnapshot(
++    public static AsyncSpawnSnapshot captureAsyncSpawnSnapshot(
          final Iterable<Entity> entities, final ServerLevel level, final EnvironmentAttributeReader environmentAttributes, final boolean countAllMobsForSpawning
      ) {
-         List<AsyncSpawnSnapshot> snapshots = new ArrayList<>();
+-        List<AsyncSpawnSnapshot> snapshots = new ArrayList<>();
++        AsyncSpawnSnapshot snapshots = new AsyncSpawnSnapshot();
 +        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
          for (Entity entity : entities) {
              if (entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence())) {
                  continue;
-@@ -143,13 +144,17 @@ public final class NaturalSpawner {
+@@ -143,26 +169,34 @@ public final class NaturalSpawner {
                  && entity.spawnReason != org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN) {
                  continue;
              }
@@ -42,16 +82,29 @@ index 3d62518d880de510e0febf34290c768dbe23b7d3..318264631c86c0007ecc1ac29b1dbc89
                  MobSpawnSettings naturalMobSpawns = environmentAttributes.getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos);
                  MobSpawnSettings.MobSpawnCost cost = naturalMobSpawns.getMobSpawnCost(entity.getType());
 -                snapshots.add(new AsyncSpawnSnapshot(pos, chunkKey, category, cost != null, cost == null ? 0.0 : cost.charge()));
-+                snapshots.add(new AsyncSpawnSnapshot(packedPos, chunkKey, category, cost != null, cost == null ? 0.0 : cost.charge()));
++                snapshots.add(packedPos, category, cost == null ? 0.0 : cost.charge());
              }
          }
          return snapshots;
-@@ -160,7 +165,7 @@ public final class NaturalSpawner {
+     }
+ 
+-    public static SpawnState createStateAsync(final int spawnableChunkCount, final List<AsyncSpawnSnapshot> snapshots) {
++    public static SpawnState createStateAsync(final int spawnableChunkCount, final AsyncSpawnSnapshot snapshots) {
+         PotentialCalculator spawnPotential = new PotentialCalculator();
          Object2IntOpenHashMap<MobCategory> mobCounts = new Object2IntOpenHashMap<>();
          it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<int[]> chunkCap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
-         for (AsyncSpawnSnapshot snapshot : snapshots) {
+-        for (AsyncSpawnSnapshot snapshot : snapshots) {
 -            if (snapshot.hasCharge()) spawnPotential.addCharge(snapshot.pos(), snapshot.charge());
-+            if (snapshot.hasCharge()) spawnPotential.addCharge(BlockPos.of(snapshot.packedPos()), snapshot.charge());
-             mobCounts.addTo(snapshot.category(), 1);
-             ++chunkCap.computeIfAbsent(snapshot.chunkKey(), key -> new int[net.minecraft.server.level.ServerPlayer.MOBCATEGORY_TOTAL_ENUMS])[snapshot.category().ordinal()];
+-            mobCounts.addTo(snapshot.category(), 1);
+-            ++chunkCap.computeIfAbsent(snapshot.chunkKey(), key -> new int[net.minecraft.server.level.ServerPlayer.MOBCATEGORY_TOTAL_ENUMS])[snapshot.category().ordinal()];
++        for (int i = 0; i < snapshots.size; ++i) {
++            long packedPos = snapshots.packedPositions[i];
++            double charge = snapshots.charges[i];
++            MobCategory category = MOB_CATEGORIES[snapshots.categories[i] & 0xFF];
++            if (charge != 0.0) spawnPotential.addCharge(BlockPos.of(packedPos), charge);
++            mobCounts.addTo(category, 1);
++            long chunkKey = ChunkPos.pack(BlockPos.getX(packedPos) >> 4, BlockPos.getZ(packedPos) >> 4);
++            ++chunkCap.computeIfAbsent(chunkKey, key -> new int[net.minecraft.server.level.ServerPlayer.MOBCATEGORY_TOTAL_ENUMS])[category.ordinal()];
          }
+         return new SpawnState(spawnableChunkCount, mobCounts, spawnPotential, null, chunkCap);
+     }
