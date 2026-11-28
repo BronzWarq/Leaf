@@ -19,7 +19,7 @@ index 0e22f482e4a690771cbb86f1dd6ded40e1485602..97b2162c4f01a9ad3287cecfade5547e
                  );
                  this.spawnCountPending = true;
 diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
-index 3d62518d880de510e0febf34290c768dbe23b7d3..b4605f4aaca7d4d58247f7f0d213de5c1a66214d 100644
+index 3d62518d880de510e0febf34290c768dbe23b7d3..7ea7c37474908009685a8431650ebf7071174173 100644
 --- a/net/minecraft/world/level/NaturalSpawner.java
 +++ b/net/minecraft/world/level/NaturalSpawner.java
 @@ -123,13 +123,39 @@ public final class NaturalSpawner {
@@ -108,3 +108,15 @@ index 3d62518d880de510e0febf34290c768dbe23b7d3..b4605f4aaca7d4d58247f7f0d213de5c
          }
          return new SpawnState(spawnableChunkCount, mobCounts, spawnPotential, null, chunkCap);
      }
+@@ -974,7 +1008,10 @@ public final class NaturalSpawner {
+                 for (int i = 0, size = players.size(); i < size; i++) {
+                     int[] counts = playersArray[i].mobCounts;
+                     for (int j = 0; j < net.minecraft.server.level.ServerPlayer.MOBCATEGORY_TOTAL_ENUMS; j++) {
+-                        counts[j] += cap[j];
++                        int categoryCount = cap[j];
++                        if (categoryCount != 0) {
++                            counts[j] += categoryCount;
++                        }
+                     }
+                 }
+             }
