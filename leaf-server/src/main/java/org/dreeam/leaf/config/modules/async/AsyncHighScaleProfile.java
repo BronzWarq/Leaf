@@ -4,7 +4,7 @@ import org.dreeam.leaf.config.ConfigCategory;
 import org.dreeam.leaf.config.ConfigModule;
 
 /**
- * Opt-in bundle for servers that prioritize high player/entity throughput.
+ * Default compatibility profile for servers that prioritize high player/entity throughput.
  *
  * <p>This deliberately does not enable parallel world ticking, alternate
  * world-generation RNG, or packet changes with known plugin incompatibilities.
@@ -15,7 +15,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
         return ConfigCategory.PERF.basePath() + ".high-scale-profile";
     }
 
-    public static boolean enabled = false;
+    public static boolean enabled = true;
     public static boolean compatibilityMode = true;
     public static boolean skipPrimedTntSaves = false;
     public static boolean optimizeNonFlushPacketSending = false;
