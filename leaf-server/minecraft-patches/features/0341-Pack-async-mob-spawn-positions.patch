@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 28 Nov 2026 21:20:17 +0000
+Subject: [PATCH] Pack async mob spawn positions
+
+
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 3d62518d880de510e0febf34290c768dbe23b7d3..318264631c86c0007ecc1ac29b1dbc890659ff3e 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -123,13 +123,14 @@ public final class NaturalSpawner {
+     }
+ 
+     // Leaf start - Pufferfish - async mob spawning
+-    public record AsyncSpawnSnapshot(BlockPos pos, long chunkKey, MobCategory category, boolean hasCharge, double charge) {}
++    public record AsyncSpawnSnapshot(long packedPos, long chunkKey, MobCategory category, boolean hasCharge, double charge) {}
+ 
+     // Capture all mutable entity and world state on the world thread before submitting work.
+     public static List<AsyncSpawnSnapshot> captureAsyncSpawnSnapshot(
+         final Iterable<Entity> entities, final ServerLevel level, final EnvironmentAttributeReader environmentAttributes, final boolean countAllMobsForSpawning
+     ) {
+         List<AsyncSpawnSnapshot> snapshots = new ArrayList<>();
++        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+         for (Entity entity : entities) {
+             if (entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence())) {
+                 continue;
+@@ -143,13 +144,17 @@ public final class NaturalSpawner {
+                 && entity.spawnReason != org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CHUNK_GEN) {
+                 continue;
+             }
+-            BlockPos pos = entity.blockPosition().immutable();
+-            long chunkKey = ChunkPos.pack(pos);
++            int blockX = entity.getBlockX();
++            int blockY = entity.getBlockY();
++            int blockZ = entity.getBlockZ();
++            pos.set(blockX, blockY, blockZ);
++            long packedPos = BlockPos.asLong(blockX, blockY, blockZ);
++            long chunkKey = ChunkPos.pack(blockX >> 4, blockZ >> 4);
+             LevelChunk chunk = level.getChunkSource().fullChunks.get(chunkKey);
+             if (chunk != null) {
+                 MobSpawnSettings naturalMobSpawns = environmentAttributes.getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, pos);
+                 MobSpawnSettings.MobSpawnCost cost = naturalMobSpawns.getMobSpawnCost(entity.getType());
+-                snapshots.add(new AsyncSpawnSnapshot(pos, chunkKey, category, cost != null, cost == null ? 0.0 : cost.charge()));
++                snapshots.add(new AsyncSpawnSnapshot(packedPos, chunkKey, category, cost != null, cost == null ? 0.0 : cost.charge()));
+             }
+         }
+         return snapshots;
+@@ -160,7 +165,7 @@ public final class NaturalSpawner {
+         Object2IntOpenHashMap<MobCategory> mobCounts = new Object2IntOpenHashMap<>();
+         it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<int[]> chunkCap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+         for (AsyncSpawnSnapshot snapshot : snapshots) {
+-            if (snapshot.hasCharge()) spawnPotential.addCharge(snapshot.pos(), snapshot.charge());
++            if (snapshot.hasCharge()) spawnPotential.addCharge(BlockPos.of(snapshot.packedPos()), snapshot.charge());
+             mobCounts.addTo(snapshot.category(), 1);
+             ++chunkCap.computeIfAbsent(snapshot.chunkKey(), key -> new int[net.minecraft.server.level.ServerPlayer.MOBCATEGORY_TOTAL_ENUMS])[snapshot.category().ordinal()];
+         }
