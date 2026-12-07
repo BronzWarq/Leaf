@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Mon, 7 Dec 2026 20:10:24 +0000
+Subject: [PATCH] Invalidate biome cache after biome changes
+
+
+diff --git a/net/minecraft/server/commands/FillBiomeCommand.java b/net/minecraft/server/commands/FillBiomeCommand.java
+index a449f15caa966cb924b8e4dbac00b5a2dfcd4bbd..2305bc8b822acf779c18ed7cc20b43c16ed5d80b 100644
+--- a/net/minecraft/server/commands/FillBiomeCommand.java
++++ b/net/minecraft/server/commands/FillBiomeCommand.java
+@@ -158,6 +158,7 @@ public class FillBiomeCommand {
+ 
+         int finalChangedCount = changedCount.intValue();
+         if (finalChangedCount > 0) {
++            level.getBiomeManager().clearBiomeCache();
+             level.getChunkSource().chunkMap.resendBiomesForChunks(chunks);
+             successMessageConsumer.accept(
+                 () -> Component.translatable(
+diff --git a/net/minecraft/world/level/biome/BiomeManager.java b/net/minecraft/world/level/biome/BiomeManager.java
+index 95fa5539748af619762a70746894edac6753eaba..be791daad7b9ccc4a5af7d2f4bc1447d4130da4a 100644
+--- a/net/minecraft/world/level/biome/BiomeManager.java
++++ b/net/minecraft/world/level/biome/BiomeManager.java
+@@ -74,6 +74,31 @@ public class BiomeManager {
+ 
+         return biome;
+     }
++
++    public void invalidateBiomeCacheAtQuart(final int quartX, final int quartY, final int quartZ) {
++        if (this.biomeCache == null) {
++            return;
++        }
++
++        for (int xOffset = 0; xOffset >= -1; --xOffset) {
++            for (int yOffset = 0; yOffset >= -1; --yOffset) {
++                for (int zOffset = 0; zOffset >= -1; --zOffset) {
++                    long cachedPos = BlockPos.asLong(quartX + xOffset, quartY + yOffset, quartZ + zOffset);
++                    int hash = (int)(it.unimi.dsi.fastutil.HashCommon.mix(cachedPos) & 65535L);
++                    if (this.biomeCachePos[hash] == cachedPos) {
++                        this.biomeCache[hash] = null;
++                    }
++                }
++            }
++        }
++    }
++
++    public void clearBiomeCache() {
++        if (this.biomeCache != null) {
++            java.util.Arrays.fill(this.biomeCache, null);
++        }
++    }
++
+     private Holder<Biome> getBiome(final net.minecraft.world.level.chunk.@org.jspecify.annotations.Nullable LevelChunk chunk, final int xMinus2, final int yMinus2, final int zMinus2) {
+         // Leaf start - Carpet-Fixes - Optimized getBiome method
+         int x = xMinus2 >> 2; // BlockPos to BiomePos
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 363f0e8579b2f46a6b804b3477923d50182a3455..86eba475fc34e6ac697e1e104a1a02da74f4b01d 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -594,6 +594,9 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             int clampedQuartY = Mth.clamp(quartY, quartMinY, quartMaxY);
+             int sectionIndex = this.getSectionIndex(QuartPos.toBlock(clampedQuartY));
+             this.sections[sectionIndex].setNoiseBiome(quartX & 3, clampedQuartY & 3, quartZ & 3, biome);
++            if (this instanceof LevelChunk levelChunk) {
++                levelChunk.getLevel().getBiomeManager().invalidateBiomeCacheAtQuart(quartX, clampedQuartY, quartZ);
++            }
+         } catch (Throwable throwable) {
+             CrashReport report = CrashReport.forThrowable(throwable, "Setting biome");
+             CrashReportCategory category = report.addCategory("Biome being set");
