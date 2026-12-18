@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Fri, 18 Dec 2026 22:53:38 +0000
+Subject: [PATCH] Budget player chunk queues and avoid unused natural spawn
+ events
+
+Offer a per-world time budget for player chunk queues, resuming with the first deferred player while keeping view updates current. Use the default spawn radius directly when Bukkit has no natural spawn listeners.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index bada1d995614d028160166002555d261821ad7dc..5dfb6bf3ad70651e76fef1b7c3528aa403dff17d 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -304,18 +304,48 @@ public final class RegionizedPlayerChunkLoader {
+         return false;
+     }
+ 
++    private static final ServerPlayer[] EMPTY_PLAYERS = new ServerPlayer[0]; // Leaf - Budget player chunk queues
++    private int nextQueuePlayer; // Leaf - Budget player chunk queues
++
+     public void tick() {
+         TickThread.ensureTickThread("Cannot tick player chunk loader async");
+-        long currTime = System.nanoTime();
+-        for (final ServerPlayer player : new java.util.ArrayList<>(this.world.players())) {
++        // Leaf start - Budget player chunk queues
++        final long currTime = System.nanoTime();
++        final ServerPlayer[] players = this.world.players().toArray(EMPTY_PLAYERS);
++        final long budgetNanos = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.chunkQueueBudgetNanos;
++        int nextIndex = 0;
++        int index = budgetNanos > 0L && this.nextQueuePlayer < players.length ? this.nextQueuePlayer : 0;
++        boolean processedQueuedWork = false;
++        int deferredPlayers = 0;
++        for (int remaining = players.length; remaining > 0; --remaining) {
++            final int playerIndex = index;
++            final ServerPlayer player = players[playerIndex];
++            if (++index == players.length) {
++                index = 0;
++            }
+             final PlayerChunkLoaderData loader = ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
+             if (loader == null || loader.removed || loader.world != this.world) {
+                 // not our problem anymore
+                 continue;
+             }
+             loader.update(); // can't invoke plugin logic
++            // Keep view changes and unloads current, even for players whose queues must wait.
++            if (budgetNanos > 0L && loader.hasQueueWork()) {
++                if (processedQueuedWork && (deferredPlayers != 0 || System.nanoTime() - currTime >= budgetNanos)) {
++                    if (deferredPlayers++ == 0) {
++                        nextIndex = playerIndex;
++                    }
++                    continue;
++                }
++                processedQueuedWork = true;
++            }
+             loader.updateQueues(currTime);
+         }
++        this.nextQueuePlayer = nextIndex;
++        if (deferredPlayers > 0) {
++            org.dreeam.leaf.util.HighScaleMetricsRegistry.recordChunkQueueDeferral(deferredPlayers);
++        }
++        // Leaf end - Budget player chunk queues
+     }
+ 
+     public static final class PlayerChunkLoaderData {
+@@ -668,6 +698,12 @@ public final class RegionizedPlayerChunkLoader {
+             return true;
+         }
+ 
++        private boolean hasQueueWork() { // Leaf - Budget player chunk queues
++            return !this.loadQueue.isEmpty() || !this.loadingQueue.isEmpty() || !this.genQueue.isEmpty()
++                || !this.generatingQueue.isEmpty() || !this.tickingQueue.isEmpty() || !this.sendQueue.isEmpty()
++                || !this.delayedTicketOps.isEmpty();
++        }
++
+         void updateQueues(final long time) {
+             TickThread.ensureTickThread(this.player, "Cannot tick player chunk loader async");
+             if (this.removed) {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 2927e583af0ff7376a6602d597068a16a78e208d..b60a76955f8320500970dba8948d1170a30c2d0b 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -724,11 +724,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         Objects.checkFromIndexSize(0, len, raw.length);
+         for (int i = 0; i < len; ++i) {
+             // Paper start - PlayerNaturallySpawnCreaturesEvent
+-            com.destroystokyo.paper.event.entity.PlayerNaturallySpawnCreaturesEvent event = raw[i].playerNaturallySpawnedEvent;
+-            if (event == null || event.isCancelled()) {
++            final int spawnRadius = raw[i].getNaturalSpawnRadius(); // Leaf - Avoid natural spawn event allocations without listeners
++            if (spawnRadius == ServerPlayer.NO_NATURAL_SPAWN_RADIUS) {
+                 continue;
+             }
+-            double blockRange = (double) ((event.getSpawnRadius() << 4) * (event.getSpawnRadius() << 4));
++            double blockRange = (double) ((spawnRadius << 4) * (spawnRadius << 4));
+             if (chunkMap.playerIsCloseEnoughForSpawning(raw[i], chunkPos, blockRange)) {
+                 // Paper end - PlayerNaturallySpawnCreaturesEvent
+                 return true;
+@@ -825,9 +825,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             if (reducedRange) {
+                 // Handle reduced range from PlayerNaturallySpawnCreaturesEvent
+                 // Paper start - PlayerNaturallySpawnCreaturesEvent
+-                final com.destroystokyo.paper.event.entity.PlayerNaturallySpawnCreaturesEvent event = player.playerNaturallySpawnedEvent;
+-                if (event == null || event.isCancelled()) continue;
+-                final int spawnRadius = event.getSpawnRadius();
++                final int spawnRadius = player.getNaturalSpawnRadius(); // Leaf - Avoid natural spawn event allocations without listeners
++                if (spawnRadius == ServerPlayer.NO_NATURAL_SPAWN_RADIUS) continue;
+                 blockRangeSquared = (double) (spawnRadius * spawnRadius) * 256.0; // (radius << 4)^2
+                 // Paper end - PlayerNaturallySpawnCreaturesEvent
+             } else {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 97b2162c4f01a9ad3287cecfade5547e63b8fd14..ef62eedeae6d03ec37fc953c4d82cf4a4ff52422 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -618,8 +618,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             for (ServerPlayer player : this.level.players()) {
+                 int chunkRange = Math.min(level.spigotConfig.mobSpawnRange, player.getBukkitEntity().getViewDistance());
+                 chunkRange = Math.min(chunkRange, 8);
+-                player.playerNaturallySpawnedEvent = new com.destroystokyo.paper.event.entity.PlayerNaturallySpawnCreaturesEvent(player.getBukkitEntity(), (byte) chunkRange);
+-                player.playerNaturallySpawnedEvent.callEvent();
++                player.updateNaturalSpawnRadius((byte) chunkRange); // Leaf - Avoid natural spawn event allocations without listeners
+             }
+             // Paper end - PlayerNaturallySpawnCreaturesEvent
+             spawnPersistent = this.level.ticksPerSpawnCategory.getLong(org.bukkit.entity.SpawnCategory.ANIMAL) != 0L && this.level.getGameTime() % this.level.ticksPerSpawnCategory.getLong(org.bukkit.entity.SpawnCategory.ANIMAL) == 0L; // CraftBukkit // Leaf - Pufferfish - async mob spawning
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index a9e39e90216a057fc2ea3f2650bb78f81f790a80..a22308e8fc61a405bbcf47fcbcb88797dc8c68ff 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -447,6 +447,31 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public boolean didPlayerJoinEvent = false; // Gale - EMC - do not process chat/commands before player has joined
+     public boolean isRealPlayer; // Paper
+     public com.destroystokyo.paper.event.entity.@Nullable PlayerNaturallySpawnCreaturesEvent playerNaturallySpawnedEvent; // Paper - PlayerNaturallySpawnCreaturesEvent
++    // Leaf start - Avoid natural spawn event allocations without listeners
++    public static final int NO_NATURAL_SPAWN_RADIUS = Integer.MIN_VALUE;
++    private int naturalSpawnRadiusWithoutEvent = NO_NATURAL_SPAWN_RADIUS;
++
++    void updateNaturalSpawnRadius(final byte radius) {
++        if (com.destroystokyo.paper.event.entity.PlayerNaturallySpawnCreaturesEvent.getHandlerList().getRegisteredListeners().length == 0) {
++            this.playerNaturallySpawnedEvent = null;
++            this.naturalSpawnRadiusWithoutEvent = radius;
++            return;
++        }
++
++        this.naturalSpawnRadiusWithoutEvent = NO_NATURAL_SPAWN_RADIUS;
++        final var event = new com.destroystokyo.paper.event.entity.PlayerNaturallySpawnCreaturesEvent(this.getBukkitEntity(), radius);
++        this.playerNaturallySpawnedEvent = event;
++        event.callEvent();
++    }
++
++    public int getNaturalSpawnRadius() {
++        final var event = this.playerNaturallySpawnedEvent;
++        if (event == null) {
++            return this.naturalSpawnRadiusWithoutEvent;
++        }
++        return event.isCancelled() ? NO_NATURAL_SPAWN_RADIUS : event.getSpawnRadius();
++    }
++    // Leaf end - Avoid natural spawn event allocations without listeners
+     public org.bukkit.event.player.PlayerQuitEvent.@Nullable QuitReason quitReason = null; // Paper - Add API for quit reason; there are a lot of changes to do if we change all methods leading to the event
+     private boolean tpsBar = false; // Purpur - Implement TPSBar
+     private boolean compassBar = false; // Purpur - Add compass command

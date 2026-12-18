@@ -28,6 +28,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static boolean protectWeakProjectiles = false;
     public static boolean reuseRandomTickBlockPos = false;
     public static boolean onlyPlayerPushable = false;
+    public static volatile long chunkQueueBudgetNanos;
 
     @Override
     public void onLoaded() {
@@ -99,6 +100,11 @@ public final class AsyncHighScaleProfile extends ConfigModule {
             globalConfig.pickStringRegionBased(
                 "Keep gameplay, world-generation, persistence, and plugin compatibility safeguards enabled.",
                 "保持玩法、世界生成、持久化和插件兼容性保护启用."));
+        final int chunkQueueBudgetMillis = globalConfig.getInt(basePath() + ".chunk-queue-budget-ms", 0,
+            globalConfig.pickStringRegionBased(
+                "Per-world time budget for advancing player chunk queues each tick. 0 disables it. The current player finishes before the remaining queues are deferred, so the budget can be exceeded.",
+                "每个世界每 tick 推进玩家区块队列的时间预算，0 表示关闭。当前玩家的队列处理结束后才会推迟其余队列，因此实际耗时可能超过预算。"));
+        chunkQueueBudgetNanos = enabled ? Math.max(0, chunkQueueBudgetMillis) * 1_000_000L : 0L;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,

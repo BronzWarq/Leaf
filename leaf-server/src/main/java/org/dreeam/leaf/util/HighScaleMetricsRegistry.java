@@ -20,6 +20,9 @@ public final class HighScaleMetricsRegistry {
     private static final LongAdder mobSpawnInline = new LongAdder();
     private static final LongAdder mobSpawnDeferred = new LongAdder();
     private static final AtomicInteger mobSpawnQueuePeak = new AtomicInteger();
+    private static final LongAdder chunkQueueLimitedWorldTicks = new LongAdder();
+    private static final LongAdder chunkQueueDeferredPlayerTicks = new LongAdder();
+    private static final AtomicInteger chunkQueueDeferredPlayersPeak = new AtomicInteger();
     private static final LongAdder playerSavesSubmitted = new LongAdder();
     private static final AtomicInteger playerSaveQueuePeak = new AtomicInteger();
     private static final LongAdder trackerTicks = new LongAdder();
@@ -78,6 +81,14 @@ public final class HighScaleMetricsRegistry {
     public static void recordMobSpawnDeferred() {
         if (HighScaleMetrics.enabled) {
             mobSpawnDeferred.increment();
+        }
+    }
+
+    public static void recordChunkQueueDeferral(final int players) {
+        if (HighScaleMetrics.enabled) {
+            chunkQueueLimitedWorldTicks.increment();
+            chunkQueueDeferredPlayerTicks.add(players);
+            updatePeak(chunkQueueDeferredPlayersPeak, players);
         }
     }
 
@@ -175,6 +186,9 @@ public final class HighScaleMetricsRegistry {
             mobSpawnInline.sum(),
             mobSpawnDeferred.sum(),
             mobSpawnQueuePeak.get(),
+            chunkQueueLimitedWorldTicks.sum(),
+            chunkQueueDeferredPlayerTicks.sum(),
+            chunkQueueDeferredPlayersPeak.get(),
             playerSavesSubmitted.sum(),
             playerSaveQueuePeak.get(),
             trackerTicks.sum(),
@@ -209,6 +223,9 @@ public final class HighScaleMetricsRegistry {
         mobSpawnInline.reset();
         mobSpawnDeferred.reset();
         mobSpawnQueuePeak.set(0);
+        chunkQueueLimitedWorldTicks.reset();
+        chunkQueueDeferredPlayerTicks.reset();
+        chunkQueueDeferredPlayersPeak.set(0);
         playerSavesSubmitted.reset();
         playerSaveQueuePeak.set(0);
         trackerTicks.reset();
@@ -246,6 +263,9 @@ public final class HighScaleMetricsRegistry {
         long mobSpawnInline,
         long mobSpawnDeferred,
         int mobSpawnQueuePeak,
+        long chunkQueueLimitedWorldTicks,
+        long chunkQueueDeferredPlayerTicks,
+        int chunkQueueDeferredPlayersPeak,
         long playerSavesSubmitted,
         int playerSaveQueuePeak,
         long trackerTicks,

@@ -58,6 +58,9 @@ public final class MetricsCommand extends PermissionedLeafSubcommand {
             + ", inline=" + snapshot.mobSpawnInline()
             + ", deferred=" + snapshot.mobSpawnDeferred()
             + ", queue-peak=" + snapshot.mobSpawnQueuePeak()));
+        sender.sendMessage(Component.text("  chunk-queues: limited-world-ticks=" + snapshot.chunkQueueLimitedWorldTicks()
+            + ", deferred-player-ticks=" + snapshot.chunkQueueDeferredPlayerTicks()
+            + ", deferred-players-peak=" + snapshot.chunkQueueDeferredPlayersPeak()));
         sender.sendMessage(Component.text("  player-save: submitted=" + snapshot.playerSavesSubmitted()
             + ", queue-peak=" + snapshot.playerSaveQueuePeak()));
         sender.sendMessage(Component.text("  tracker: ticks=" + snapshot.trackerTicks()

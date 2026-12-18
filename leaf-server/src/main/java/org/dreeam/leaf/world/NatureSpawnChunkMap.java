@@ -1,7 +1,6 @@
 package org.dreeam.leaf.world;
 
 import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
-import com.destroystokyo.paper.event.entity.PlayerNaturallySpawnCreaturesEvent;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.server.level.FullChunkStatus;
@@ -188,16 +187,10 @@ public final class NatureSpawnChunkMap {
             if (player.isSpectator()) {
                 // Spectators do not contribute a natural-spawn center.
             } else {
-                PlayerNaturallySpawnCreaturesEvent event = player.playerNaturallySpawnedEvent;
-                if (event != null && !event.isCancelled()) {
-                    int range = event.getSpawnRadius();
-                    if (range > MAX_RADIUS) {
-                        range = MAX_RADIUS;
-                    }
-                    if (range >= 0) {
-                        spawnCenter = player.chunkPosition().longKey();
-                        spawnRadius = (byte) range;
-                    }
+                final int range = player.getNaturalSpawnRadius();
+                if (range >= 0) {
+                    spawnCenter = player.chunkPosition().longKey();
+                    spawnRadius = (byte) Math.min(range, MAX_RADIUS);
                 }
             }
             if (playerChanged || spawnCenters[index] != spawnCenter || spawnRadii[index] != spawnRadius) {
