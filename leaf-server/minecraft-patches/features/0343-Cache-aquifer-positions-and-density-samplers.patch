@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Fri, 18 Dec 2026 18:10:01 +0000
+Subject: [PATCH] Cache aquifer positions and density samplers
+
+License: LGPL-3.0-only (https://www.gnu.org/licenses/lgpl-3.0.html)
+
+Adapt the packed aquifer position cache and weak identity sampler fast path from C2ME-fabric (RelativityMC/C2ME-fabric, commit c11406a; source files c2me-opts-worldgen-vanilla/.../MixinAquiferSamplerImpl.java and c2me-opts-worldgen-general/.../MixinSamplerCache.java).
+
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index 7b53acc0c5f02bc1ae27852b36b6864baa1a72de..74720b793cd8f781c5f57aede22be73a1425eb51 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -111,7 +111,7 @@ public interface Aquifer {
+         private final DensitySampler.Bound lavaNoise;
+         private final PositionalRandomFactory positionalRandomFactory;
+         private final Aquifer.@Nullable FluidStatus[] aquiferCache;
+-        private final long[] aquiferLocationCache;
++        private final short[] aquiferPositionCache; // Leaf - Cache packed aquifer positions, adapting C2ME's optimization
+         private final Aquifer.FluidPicker globalFluidPicker;
+         private final DensitySampler.Bound exclusion;
+         private boolean shouldScheduleFluidUpdate;
+@@ -153,8 +153,9 @@ public interface Aquifer {
+             this.gridSizeZ = maxGridZ - this.minGridZ + 1;
+             int totalGridSize = this.gridSizeX * gridSizeY * this.gridSizeZ;
+             this.aquiferCache = new Aquifer.FluidStatus[totalGridSize];
+-            this.aquiferLocationCache = new long[totalGridSize];
+-            Arrays.fill(this.aquiferLocationCache, Long.MAX_VALUE);
++            this.aquiferPositionCache = new short[totalGridSize]; // Leaf start - Cache packed aquifer positions
++            Arrays.fill(this.aquiferPositionCache, (short) -1);
++            // Leaf end - Cache packed aquifer positions
+             int maxAdjustedSurfaceLevel = this.adjustSurfaceLevel(
+                 this.maxSurfaceLevel(fromGridX(this.minGridX, 0), fromGridZ(this.minGridZ, 0), fromGridX(maxGridX, 9), fromGridZ(maxGridZ, 9))
+             );
+@@ -239,23 +240,16 @@ public interface Aquifer {
+                         int spacedGridY = yAnchor + y1;
+                         int spacedGridZ = zAnchor + z1;
+                         int index = this.getIndex(spacedGridX, spacedGridY, spacedGridZ);
+-                        long existingLocation = this.aquiferLocationCache[index];
+-                        long location;
+-                        if (existingLocation != Long.MAX_VALUE) {
+-                            location = existingLocation;
+-                        } else {
++                        short packedPosition = this.aquiferPositionCache[index];
++                        if (packedPosition == -1) { // Leaf - Cache packed aquifer positions
+                             RandomSource random = this.positionalRandomFactory.at(spacedGridX, spacedGridY, spacedGridZ);
+-                            location = BlockPos.asLong(
+-                                fromGridX(spacedGridX, random.nextInt(10)),
+-                                fromGridY(spacedGridY, random.nextInt(9)),
+-                                fromGridZ(spacedGridZ, random.nextInt(10))
+-                            );
+-                            this.aquiferLocationCache[index] = location;
++                            packedPosition = (short) ((random.nextInt(10) << 8) | (random.nextInt(9) << 4) | random.nextInt(10)); // Leaf - Cache packed aquifer positions
++                            this.aquiferPositionCache[index] = packedPosition; // Leaf - Cache packed aquifer positions
+                         }
+ 
+-                        int dx = BlockPos.getX(location) - blockX;
+-                        int dy = BlockPos.getY(location) - blockY;
+-                        int dz = BlockPos.getZ(location) - blockZ;
++                        int dx = fromGridX(spacedGridX, (packedPosition >>> 8) & 15) - blockX; // Leaf - Cache packed aquifer positions
++                        int dy = fromGridY(spacedGridY, (packedPosition >>> 4) & 15) - blockY; // Leaf - Cache packed aquifer positions
++                        int dz = fromGridZ(spacedGridZ, packedPosition & 15) - blockZ; // Leaf - Cache packed aquifer positions
+                         int newDistance = dx * dx + dy * dy + dz * dz;
+                         if (distanceSqr1 >= newDistance) {
+                             closestIndex4 = closestIndex3;
+@@ -455,8 +449,15 @@ public interface Aquifer {
+                 return oldStatus;
+             }
+ 
+-            long location = this.aquiferLocationCache[index];
+-            Aquifer.FluidStatus status = this.computeFluid(BlockPos.getX(location), BlockPos.getY(location), BlockPos.getZ(location));
++            int gridX = index % this.gridSizeX + this.minGridX; // Leaf start - Decode packed aquifer positions
++            int gridY = index / (this.gridSizeX * this.gridSizeZ) + this.minGridY;
++            int gridZ = (index / this.gridSizeX) % this.gridSizeZ + this.minGridZ;
++            short packedPosition = this.aquiferPositionCache[index];
++            Aquifer.FluidStatus status = this.computeFluid(
++                fromGridX(gridX, (packedPosition >>> 8) & 15),
++                fromGridY(gridY, (packedPosition >>> 4) & 15),
++                fromGridZ(gridZ, packedPosition & 15)
++            ); // Leaf end - Decode packed aquifer positions
+             this.aquiferCache[index] = status;
+             return status;
+         }
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/DensityFunctionCompiler.java b/net/minecraft/world/level/levelgen/densityfunction/DensityFunctionCompiler.java
+index 299c1e460b47fe872313fd1392525e4a3ac3df0c..a22bca073dc534a389b2908072352f2d7f71d1bd 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/DensityFunctionCompiler.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/DensityFunctionCompiler.java
+@@ -12,6 +12,7 @@ import net.minecraft.world.level.levelgen.densityfunction.op.CacheFunction;
+ public class DensityFunctionCompiler {
+     private final DensityFunction.CompileContext context;
+     private final Map<DensityFunction, DensitySampler> samplers = new ConcurrentHashMap<>();
++    private final java.util.concurrent.ConcurrentMap<DensityFunction, DensitySampler> identitySamplers = new com.google.common.collect.MapMaker().weakKeys().makeMap(); // Leaf - Add identity fast path for density samplers, adapting C2ME
+     private final Function<DensityFunction, DensitySampler> optimizeAndCompile = this::optimizeAndCompile;
+     private final DfRewriteRule optimizerRule = DfRewriteRule.sequence(new DfRewriteRule() {
+         @Override
+@@ -29,7 +30,14 @@ public class DensityFunctionCompiler {
+     }
+ 
+     public DensitySampler getSampler(final DensityFunction function) {
+-        return this.samplers.computeIfAbsent(function, this.optimizeAndCompile);
++        DensitySampler cached = this.identitySamplers.get(function); // Leaf start - Add identity fast path for density samplers
++        if (cached != null) {
++            return cached;
++        }
++
++        DensitySampler sampler = this.samplers.computeIfAbsent(function, this.optimizeAndCompile);
++        this.identitySamplers.putIfAbsent(function, sampler);
++        return sampler; // Leaf end - Add identity fast path for density samplers
+     }
+ 
+     private DensitySampler optimizeAndCompile(final DensityFunction function) {
