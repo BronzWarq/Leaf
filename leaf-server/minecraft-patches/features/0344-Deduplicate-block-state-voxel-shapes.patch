@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Fri, 18 Dec 2026 18:43:45 +0000
+Subject: [PATCH] Deduplicate block state voxel shapes
+
+Adapt Moonrise's structural shape interner from Tuinity/Moonrise commit 6ac72a0. Share immutable collision, occlusion, and face shapes only when their class, voxel data, and effective coordinate grids match.
+
+Source license: GPL-3.0-or-later.
+
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/shape/ShapeInterner.java b/ca/spottedleaf/moonrise/patches/collisions/shape/ShapeInterner.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae3e873df5a60481b3d689a9f32937e11d6a47be
+--- /dev/null
++++ b/ca/spottedleaf/moonrise/patches/collisions/shape/ShapeInterner.java
+@@ -0,0 +1,99 @@
++package ca.spottedleaf.moonrise.patches.collisions.shape;
++
++import it.unimi.dsi.fastutil.Hash;
++import it.unimi.dsi.fastutil.HashCommon;
++import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
++import net.minecraft.world.phys.shapes.ArrayVoxelShape;
++import net.minecraft.world.phys.shapes.CubeVoxelShape;
++import net.minecraft.world.phys.shapes.Shapes;
++import net.minecraft.world.phys.shapes.VoxelShape;
++import java.util.Arrays;
++
++/**
++ * Deduplicates block state shapes. Shapes are shared only when their class, voxel data, and effective
++ * coordinate grids match, since collision operations depend on the grid as well as the occupied volume.
++ * Adapted from Moonrise (Tuinity/Moonrise, commit 6ac72a0, GPL-3.0-or-later).
++ */
++public final class ShapeInterner {
++
++    private static final Hash.Strategy<VoxelShape> STRUCTURAL_STRATEGY = new Hash.Strategy<>() {
++        @Override
++        public int hashCode(final VoxelShape shape) {
++            if (shape == null) {
++                return 0;
++            }
++
++            final CachedShapeData data = ((CollisionVoxelShape)shape).moonrise$getCachedVoxelData();
++            final CollisionVoxelShape collisionShape = (CollisionVoxelShape)shape;
++
++            int hash = shape.getClass().hashCode();
++            hash = 31 * hash + data.sizeX();
++            hash = 31 * hash + data.sizeY();
++            hash = 31 * hash + data.sizeZ();
++            hash = 31 * hash + Arrays.hashCode(data.voxelSet());
++            hash = 31 * hash + hashCoords(collisionShape.moonrise$rootCoordinatesX(), collisionShape.moonrise$offsetX());
++            hash = 31 * hash + hashCoords(collisionShape.moonrise$rootCoordinatesY(), collisionShape.moonrise$offsetY());
++            hash = 31 * hash + hashCoords(collisionShape.moonrise$rootCoordinatesZ(), collisionShape.moonrise$offsetZ());
++            return HashCommon.mix(hash);
++        }
++
++        @Override
++        public boolean equals(final VoxelShape a, final VoxelShape b) {
++            if (a == b) {
++                return true;
++            }
++            if (a == null || b == null || a.getClass() != b.getClass()) {
++                return false;
++            }
++
++            final CachedShapeData dataA = ((CollisionVoxelShape)a).moonrise$getCachedVoxelData();
++            final CachedShapeData dataB = ((CollisionVoxelShape)b).moonrise$getCachedVoxelData();
++            final CollisionVoxelShape shapeA = (CollisionVoxelShape)a;
++            final CollisionVoxelShape shapeB = (CollisionVoxelShape)b;
++
++            return dataA.sizeX() == dataB.sizeX() && dataA.sizeY() == dataB.sizeY() && dataA.sizeZ() == dataB.sizeZ()
++                && Arrays.equals(dataA.voxelSet(), dataB.voxelSet())
++                && coordsEqual(shapeA.moonrise$rootCoordinatesX(), shapeA.moonrise$offsetX(), shapeB.moonrise$rootCoordinatesX(), shapeB.moonrise$offsetX())
++                && coordsEqual(shapeA.moonrise$rootCoordinatesY(), shapeA.moonrise$offsetY(), shapeB.moonrise$rootCoordinatesY(), shapeB.moonrise$offsetY())
++                && coordsEqual(shapeA.moonrise$rootCoordinatesZ(), shapeA.moonrise$offsetZ(), shapeB.moonrise$rootCoordinatesZ(), shapeB.moonrise$offsetZ());
++        }
++    };
++
++    private static final ObjectOpenCustomHashSet<VoxelShape> SHAPES = new ObjectOpenCustomHashSet<>(STRUCTURAL_STRATEGY);
++    static {
++        SHAPES.add(Shapes.empty());
++        SHAPES.add(Shapes.block());
++    }
++
++    private static int hashCoords(final double[] coords, final double offset) {
++        int hash = 1;
++        for (final double coord : coords) {
++            hash = 31 * hash + Long.hashCode(Double.doubleToLongBits(coord + offset));
++        }
++        return hash;
++    }
++
++    private static boolean coordsEqual(final double[] coordsA, final double offsetA, final double[] coordsB, final double offsetB) {
++        if (coordsA.length != coordsB.length) {
++            return false;
++        }
++        for (int i = 0; i < coordsA.length; ++i) {
++            if (Double.doubleToLongBits(coordsA[i] + offsetA) != Double.doubleToLongBits(coordsB[i] + offsetB)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    public static VoxelShape intern(final VoxelShape shape) {
++        if (shape == null || (shape.getClass() != ArrayVoxelShape.class && shape.getClass() != CubeVoxelShape.class)) {
++            return shape;
++        }
++
++        synchronized (SHAPES) {
++            return SHAPES.addOrGet(shape);
++        }
++    }
++
++    private ShapeInterner() {}
++}
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 1c1b727a657429c576c36ff4b044178a82a23f1a..35ae4a34e07119029ccdd3f763d6de39f5316c01 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -632,7 +632,9 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+             this.shapeExceedsCube = this.cache == null || this.cache.largeCollisionShape; // Paper - moved from actual method to here
+ 
+             this.legacySolid = this.calculateSolid();
+-            this.occlusionShape = this.canOcclude ? this.owner.getOcclusionShape(this.asState()) : Shapes.empty();
++            this.occlusionShape = ca.spottedleaf.moonrise.patches.collisions.shape.ShapeInterner.intern(
++                this.canOcclude ? this.owner.getOcclusionShape(this.asState()) : Shapes.empty()
++            ); // Leaf - Deduplicate block state shapes, adapted from Moonrise
+             this.solidRender = Block.isShapeFullBlock(this.occlusionShape);
+             if (this.occlusionShape.isEmpty()) {
+                 this.occlusionShapesByFace = EMPTY_OCCLUSION_SHAPES;
+@@ -642,7 +644,9 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+                 this.occlusionShapesByFace = new VoxelShape[DIRECTIONS.length];
+ 
+                 for (Direction direction : DIRECTIONS) {
+-                    this.occlusionShapesByFace[direction.ordinal()] = this.occlusionShape.getFaceShape(direction);
++                    this.occlusionShapesByFace[direction.ordinal()] = ca.spottedleaf.moonrise.patches.collisions.shape.ShapeInterner.intern(
++                        this.occlusionShape.getFaceShape(direction)
++                    ); // Leaf - Deduplicate block state shapes, adapted from Moonrise
+                 }
+             }
+ 
+@@ -1171,7 +1175,9 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+ 
+             private Cache(final BlockState state) {
+                 Block block = state.getBlock();
+-                this.collisionShape = block.getCollisionShape(state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO, CollisionContext.empty());
++                this.collisionShape = ca.spottedleaf.moonrise.patches.collisions.shape.ShapeInterner.intern(
++                    block.getCollisionShape(state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO, CollisionContext.empty())
++                ); // Leaf - Deduplicate block state shapes, adapted from Moonrise
+                 if (!this.collisionShape.isEmpty() && state.hasOffsetFunction()) {
+                     throw new IllegalStateException(
+                         String.format(
