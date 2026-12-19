@@ -32,6 +32,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static int maxInFlightChunksPerWorld;
     public static boolean idleChunkAutosave;
     public static boolean clientAwareChunkSending;
+    public static boolean sharedChunkPacketSnapshots;
 
     @Override
     public void onLoaded() {
@@ -121,6 +122,10 @@ public final class AsyncHighScaleProfile extends ConfigModule {
             globalConfig.pickStringRegionBased(
                 "Pace player chunk batches using client acknowledgements and network backpressure, within the server's send limit.",
                 "在服务端发送限制内，根据客户端确认和网络背压调节玩家区块批次。")) && enabled;
+        sharedChunkPacketSnapshots = globalConfig.getBoolean(basePath() + ".share-chunk-packet-snapshots", true,
+            globalConfig.pickStringRegionBased(
+                "Reuse unchanged section and light data when several players receive the same chunk within a tick. Worlds with Anti-Xray use normal packet construction.",
+                "当多个玩家在同一 tick 接收同一个区块时，复用未改变的区块段和光照数据。启用了反透视的世界按普通方式构建数据包。")) && enabled;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,

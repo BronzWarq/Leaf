@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 16:00:35 +0000
+Subject: [PATCH] Reuse unchanged chunk packet data within a world tick
+
+Inspired by Minestom chunk packet caching. Keep recipient payloads independent, detect changes to sections and visible light, and use the standard construction path in worlds with Anti-Xray.
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index ce1cd4e455bd94ac3747a9288f306197f60875c1..642244a8c579be7cbc0f26ff17f1a9ff4471d706 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -69,6 +69,11 @@ public final class SWMRNibbleArray {
+     private byte[] storageUpdating;
+     private boolean updatingDirty; // only returns whether storageUpdating is dirty
+     private volatile byte[] storageVisible;
++    private volatile long leaf$visibleRevision; // Leaf - Detect changes to serialized chunk light
++
++    public final long leaf$getVisibleRevision() {
++        return this.leaf$visibleRevision;
++    }
+ 
+     public SWMRNibbleArray() {
+         this(null, false); // lazy init
+@@ -395,6 +400,7 @@ public final class SWMRNibbleArray {
+             this.updatingDirty = false;
+             this.stateVisible = this.stateUpdating;
+             this.cachedIsAllZeroValid = false; // Leaf - Optimize chunkUnload - Invalidate cache on update
++            ++this.leaf$visibleRevision; // Leaf - Publish the packet revision after the visible state
+         }
+ 
+         return true;
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index 18d8d65e8a1d128ce8e737650cb9452c4379773b..dff74f057d6ec838b2113dce451407afcff889ba 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -19,6 +19,7 @@ import net.minecraft.network.codec.ByteBufCodecs;
+ import net.minecraft.network.codec.StreamCodec;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.BlockEntityType;
++import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.world.level.chunk.LevelChunkSection;
+ import net.minecraft.world.level.levelgen.Heightmap;
+@@ -67,6 +68,12 @@ public class ClientboundLevelChunkPacketData {
+         this(levelChunk, null);
+     }
+     public ClientboundLevelChunkPacketData(final LevelChunk levelChunk, final io.papermc.paper.antixray.ChunkPacketInfo<net.minecraft.world.level.block.state.BlockState> chunkPacketInfo) {
++        this(levelChunk, chunkPacketInfo, null);
++    }
++
++    ClientboundLevelChunkPacketData(final LevelChunk levelChunk,
++                                   final io.papermc.paper.antixray.@Nullable ChunkPacketInfo<BlockState> chunkPacketInfo,
++                                   final byte @Nullable [] sectionsSnapshot) {
+         // Paper end - Anti-Xray - Add chunk packet info
+         // Leaf start - Optimize chunk packet construction
+         this.heightmaps = new java.util.EnumMap<>(Heightmap.Types.class);
+@@ -76,12 +83,17 @@ public class ClientboundLevelChunkPacketData {
+             }
+         }
+         // Leaf end - Optimize chunk packet construction
+-        this.buffer = new byte[calculateChunkSize(levelChunk)];
+-        // Paper start - Anti-Xray - Add chunk packet info
+-        if (chunkPacketInfo != null) {
+-            chunkPacketInfo.setBuffer(this.buffer);
++        // Leaf - Keep each packet's buffer independent of the snapshot and of other connections.
++        if (sectionsSnapshot != null && chunkPacketInfo == null) {
++            this.buffer = sectionsSnapshot.clone();
++        } else {
++            this.buffer = new byte[calculateChunkSize(levelChunk)];
++            // Paper start - Anti-Xray - Add chunk packet info
++            if (chunkPacketInfo != null) {
++                chunkPacketInfo.setBuffer(this.buffer);
++            }
++            extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk, chunkPacketInfo);
+         }
+-        extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk, chunkPacketInfo);
+         this.blockEntitiesData = Lists.newArrayList();
+         int totalTileEntities = 0; // Paper - Handle oversized block entities in chunks
+ 
+@@ -162,6 +174,14 @@ public class ClientboundLevelChunkPacketData {
+         return this.heightmaps;
+     }
+ 
++    byte[] leaf$copySections() {
++        return this.buffer.clone();
++    }
++
++    int leaf$getSectionBytes() {
++        return this.buffer.length;
++    }
++
+     private record BlockEntityInfo(byte packedXZ, short y, BlockEntityType<?> type, Optional<CompoundTag> tag) {
+         public static final StreamCodec<RegistryFriendlyByteBuf, ClientboundLevelChunkPacketData.BlockEntityInfo> STREAM_CODEC = StreamCodec.composite(
+             ByteBufCodecs.BYTE,
+diff --git a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+index 4b09b2c0822cb9293560aeaf5ed1de7d2eb283e6..64dcb6538395f155b8bdb7f1c856ba9c5b0c47f5 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+@@ -115,6 +115,27 @@ public record ClientboundLightUpdatePacketData(
+         }
+     }
+     // Leaf end - Rewrite ClientboundLightUpdatePacketData
++
++    // Leaf start - Give each packet its own editable light payload
++    ClientboundLightUpdatePacketData leaf$copy() {
++        return new ClientboundLightUpdatePacketData(
++            (BitSet)this.skyYMask.clone(), (BitSet)this.blockYMask.clone(),
++            (BitSet)this.emptySkyYMask.clone(), (BitSet)this.emptyBlockYMask.clone(),
++            copyLightUpdates(this.skyUpdates), copyLightUpdates(this.blockUpdates)
++        );
++    }
++
++    private static List<byte[]> copyLightUpdates(final List<byte[]> updates) {
++        if (updates.isEmpty()) {
++            return List.of();
++        }
++        final byte[][] result = new byte[updates.size()][];
++        for (int i = 0; i < result.length; ++i) {
++            result[i] = updates.get(i).clone();
++        }
++        return java.util.Arrays.asList(result);
++    }
++    // Leaf end - Give each packet its own editable light payload
+     private void prepareSectionData(
+         final ChunkPos pos,
+         final LevelLightEngine lightEngine,
+diff --git a/net/minecraft/network/protocol/game/LeafChunkPacketCache.java b/net/minecraft/network/protocol/game/LeafChunkPacketCache.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcb4e41d8ff879fd626919f1eba7200c80b3cccd
+--- /dev/null
++++ b/net/minecraft/network/protocol/game/LeafChunkPacketCache.java
+@@ -0,0 +1,164 @@
++package net.minecraft.network.protocol.game;
++
++import ca.spottedleaf.moonrise.common.util.TickThread;
++import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel;
++import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
++import io.papermc.paper.antixray.ChunkPacketBlockController;
++import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.chunk.PalettedContainer;
++import net.minecraft.world.level.lighting.LevelLightEngine;
++import org.jspecify.annotations.Nullable;
++
++/** Reuses serialized data for repeated sends of the same chunk on its owning tick thread. */
++public final class LeafChunkPacketCache {
++    private static final int MAX_CHUNKS = 32;
++    private static final int MAX_SECTION_BYTES = 64 * 1024;
++    private static final int MAX_LIGHT_SECTIONS = 32;
++    private final Long2ObjectLinkedOpenHashMap<Entry> entries = new Long2ObjectLinkedOpenHashMap<>(MAX_CHUNKS);
++    private int tick;
++
++    public void clear() {
++        this.entries.clear();
++    }
++
++    public ClientboundLevelChunkWithLightPacket createPacket(final ServerLevel level, final LevelChunk chunk, final boolean modifyBlocks) {
++        final ChunkPos pos = chunk.getPos();
++        final LevelLightEngine lightEngine = level.getLightEngine();
++        if (modifyBlocks || level.chunkPacketBlockController != ChunkPacketBlockController.NO_OPERATION_INSTANCE
++            || !TickThread.isTickThreadFor(level, pos.x(), pos.z())
++            || !chunk.isLightCorrect() || lightEngine.getLightSectionCount() > MAX_LIGHT_SECTIONS
++            || ((ChunkSystemLevel)level).moonrise$getAnyChunkIfLoaded(pos.x(), pos.z()) != chunk) {
++            return new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, modifyBlocks);
++        }
++
++        final int currentTick = level.getServer().getTickCount();
++        if (currentTick != this.tick) {
++            this.clear();
++            this.tick = currentTick;
++        }
++
++        final long key = pos.pack();
++        Entry entry = this.entries.getAndMoveToLast(key);
++        if (entry == null || entry.chunk != chunk) {
++            // Most chunks are sent only once. Defer serialized snapshots until a second recipient.
++            if (entry == null && this.entries.size() == MAX_CHUNKS) {
++                this.entries.removeFirst();
++            }
++            this.entries.putAndMoveToLast(key, new Entry(chunk));
++            return new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
++        }
++        if (entry.oversized) {
++            return new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
++        }
++
++        final Snapshot snapshot = entry.snapshot;
++        if (snapshot != null && snapshot.revision.matches(chunk)) {
++            return new ClientboundLevelChunkWithLightPacket(
++                pos.x(), pos.z(), new ClientboundLevelChunkPacketData(chunk, null, snapshot.sections), snapshot.light.leaf$copy()
++            );
++        }
++
++        final PacketRevision revision = new PacketRevision(chunk);
++        final ClientboundLevelChunkWithLightPacket packet = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
++        entry.oversized = packet.chunkData().leaf$getSectionBytes() > MAX_SECTION_BYTES;
++        if (!entry.oversized && revision.matches(chunk)) {
++            entry.snapshot = new Snapshot(revision, packet.chunkData().leaf$copySections(), packet.lightData().leaf$copy());
++        } else {
++            entry.snapshot = null;
++        }
++        return packet;
++    }
++
++    private static final class Entry {
++        private final LevelChunk chunk;
++        private @Nullable Snapshot snapshot;
++        private boolean oversized;
++
++        private Entry(final LevelChunk chunk) {
++            this.chunk = chunk;
++        }
++    }
++
++    private record Snapshot(PacketRevision revision, byte[] sections, ClientboundLightUpdatePacketData light) {}
++
++    private static final class PacketRevision {
++        private final SectionRevision[] sections;
++        private final LightRevision blockLight;
++        private final LightRevision skyLight;
++        private final boolean hasSkyEmptinessMap;
++
++        private PacketRevision(final LevelChunk chunk) {
++            final LevelChunkSection[] chunkSections = chunk.getSections();
++            this.sections = new SectionRevision[chunkSections.length];
++            for (int i = 0; i < chunkSections.length; ++i) {
++                final LevelChunkSection section = chunkSections[i];
++                final Object biomes = section.getBiomes();
++                this.sections[i] = new SectionRevision(
++                    section, section.leaf$getPacketBlockCounts(), section.getStates().leaf$getPacketRevision(),
++                    biomes, biomes instanceof PalettedContainer<?> palette ? palette.leaf$getPacketRevision() : 0L
++                );
++            }
++            this.blockLight = new LightRevision(chunk.starlight$getBlockNibbles());
++            this.skyLight = new LightRevision(chunk.starlight$getSkyNibbles());
++            this.hasSkyEmptinessMap = chunk.starlight$getSkyEmptinessMap() != null;
++        }
++
++        private boolean matches(final LevelChunk chunk) {
++            final LevelChunkSection[] chunkSections = chunk.getSections();
++            if (chunkSections.length != this.sections.length) {
++                return false;
++            }
++            for (int i = 0; i < chunkSections.length; ++i) {
++                if (!this.sections[i].matches(chunkSections[i])) {
++                    return false;
++                }
++            }
++            return chunk.isLightCorrect() && this.hasSkyEmptinessMap == (chunk.starlight$getSkyEmptinessMap() != null)
++                && this.blockLight.matches(chunk.starlight$getBlockNibbles()) && this.skyLight.matches(chunk.starlight$getSkyNibbles());
++        }
++    }
++
++    private record SectionRevision(LevelChunkSection section, int blockCounts, long blockRevision, Object biomes, long biomeRevision) {
++        private boolean matches(final LevelChunkSection current) {
++            return this.section == current && this.blockCounts == current.leaf$getPacketBlockCounts()
++                && this.blockRevision == current.getStates().leaf$getPacketRevision() && this.biomes == current.getBiomes()
++                && this.biomes instanceof PalettedContainer<?> palette && this.biomeRevision == palette.leaf$getPacketRevision();
++        }
++    }
++
++    private static final class LightRevision {
++        private final SWMRNibbleArray @Nullable [] nibbles;
++        private final long[] revisions;
++
++        private LightRevision(final SWMRNibbleArray @Nullable [] nibbles) {
++            this.nibbles = nibbles == null ? null : nibbles.clone();
++            this.revisions = new long[nibbles == null ? 0 : nibbles.length];
++            if (this.nibbles != null) {
++                for (int i = 0; i < this.nibbles.length; ++i) {
++                    final SWMRNibbleArray nibble = this.nibbles[i];
++                    this.revisions[i] = nibble == null ? 0L : nibble.leaf$getVisibleRevision();
++                }
++            }
++        }
++
++        private boolean matches(final SWMRNibbleArray @Nullable [] current) {
++            if (this.nibbles == null || current == null) {
++                return this.nibbles == current;
++            }
++            if (this.nibbles.length != current.length) {
++                return false;
++            }
++            for (int i = 0; i < current.length; ++i) {
++                final SWMRNibbleArray nibble = current[i];
++                if (this.nibbles[i] != nibble || (nibble != null && this.revisions[i] != nibble.leaf$getVisibleRevision())) {
++                    return false;
++                }
++            }
++            return true;
++        }
++    }
++}
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index bd8e38031033b53ec43805fdb41b057a0dbfaaf0..d8a0d30c821c2eda7562133224ca7a97791afa47 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -73,6 +73,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     private final ObjectArrayList<LevelChunk> spawningChunks = new ObjectArrayList<>(); // Leaf - optimize mob spawning
+     private final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceOpenHashSet<>();
+     private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<PendingLightUpdates> pendingLightUpdates = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(); // Leaf - coalesce light notifications
++    private final net.minecraft.network.protocol.game.LeafChunkPacketCache leaf$chunkPacketCache = new net.minecraft.network.protocol.game.LeafChunkPacketCache();
++
++    public net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket leaf$createChunkPacket(final LevelChunk chunk, final boolean modifyBlocks) {
++        return this.leaf$chunkPacketCache.createPacket(this.level, chunk, modifyBlocks);
++    }
++
+     @VisibleForDebug
+     private NaturalSpawner.@Nullable SpawnState lastSpawnState;
+     private volatile NaturalSpawner.@Nullable SpawnState asyncSpawnState; // Leaf - Pufferfish - async mob spawning
+@@ -541,6 +547,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         this.chunkMap.tick(haveTime);
+         profiler.pop();
+         this.clearCache();
++        this.leaf$chunkPacketCache.clear(); // Leaf - Drop packet snapshots even if no more chunks are sent
+     }
+ 
+     private void tickChunks() {
+diff --git a/net/minecraft/server/network/PlayerChunkSender.java b/net/minecraft/server/network/PlayerChunkSender.java
+index 97d6039a5d1cdf3344ae1ddd4dd4d3687828538c..59950b262593b3f16052d9df8d5c1cb52d9f73ee 100644
+--- a/net/minecraft/server/network/PlayerChunkSender.java
++++ b/net/minecraft/server/network/PlayerChunkSender.java
+@@ -116,7 +116,11 @@ public class PlayerChunkSender {
+     public static void sendChunk(final ServerGamePacketListenerImpl connection, final ServerLevel level, final LevelChunk chunk) { // Paper - rewrite chunk system - public
+         // Paper start - Anti-Xray
+         final boolean shouldModify = level.chunkPacketBlockController.shouldModify(connection.player, chunk);
+-        connection.send(new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null, shouldModify));
++        if (org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.sharedChunkPacketSnapshots) { // Leaf - Cache repeated full chunk packet data
++            connection.send(level.getChunkSource().leaf$createChunkPacket(chunk, shouldModify));
++        } else {
++            connection.send(new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null, shouldModify));
++        }
+         // Paper end - Anti-Xray
+         // Paper start - PlayerChunkLoadEvent
+         if (io.papermc.paper.event.packet.PlayerChunkLoadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index bfdf30d94c842f77a44922b87c1f4c67d2f9668b..c6c7310b34cdee083531e91dc1fda3d1af69dbc6 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -263,6 +263,10 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.biomes;
+     }
+ 
++    public int leaf$getPacketBlockCounts() {
++        return (this.nonEmptyBlockCount << 16) | (this.fluidCount & 0xFFFF);
++    }
++
+     public void read(final FriendlyByteBuf buffer) {
+         this.nonEmptyBlockCount = buffer.readShort();
+         this.fluidCount = buffer.readShort();
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index f58e85063f9b8c46c3c021697decb30b4d2e4623..f289d3870f92e2fa98c80208e4e986a8da75f2dd 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -25,6 +25,7 @@ import org.jspecify.annotations.Nullable;
+ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainerRO<T> {
+     private static final int MIN_PALETTE_BITS = 0;
+     public volatile PalettedContainer.Data<T> data; // Paper - optimise collisions - public
++    private long leaf$packetRevision; // Leaf - Only read when sending a fully loaded chunk on its owning thread
+     public final Strategy<T> strategy; // Paper - optimise chunk generation - public
+     private final T @Nullable [] presetValues; // Paper - Anti-Xray - Add preset values
+     //private final ThreadingDetector threadingDetector = new ThreadingDetector("PalettedContainer"); // Paper - unused
+@@ -41,6 +42,10 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+     // Leaf end - optimize PalettedContainer#get
+ 
++    public final long leaf$getPacketRevision() {
++        return this.leaf$packetRevision;
++    }
++
+     public void acquire() {
+         // this.threadingDetector.checkAndLock(); // Paper - disable this - use proper synchronization
+     }
+@@ -194,7 +199,9 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.data = newData;
+         // Paper start - Anti-Xray
+         this.addPresetValues();
+-        return lastAddedValue == null ? -1 : newData.palette.idFor(lastAddedValue, PaletteResize.noResizeExpected());
++        final int id = lastAddedValue == null ? -1 : newData.palette.idFor(lastAddedValue, PaletteResize.noResizeExpected());
++        ++this.leaf$packetRevision; // Leaf - Detect changes to serialized chunk sections
++        return id;
+         // Paper end - Anti-Xray
+     }
+     // Paper end - Anti-Xray
+@@ -218,6 +225,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         final int paletteIdx = this.data.palette.idFor(value, this);
+         final PalettedContainer.Data<T> data = this.data;
+         final int prev = data.storage.getAndSet(index, paletteIdx);
++        ++this.leaf$packetRevision; // Leaf - Detect changes to serialized chunk sections
+         return readPalette(data, prev);
+         // Paper end - optimise palette reads
+     }
+@@ -235,6 +243,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public void set(final int index, final T value) { // Paper - optimise chunk generation - public
+         int id = this.data.palette.idFor(value, this);
+         this.data.storage.set(index, id);
++        ++this.leaf$packetRevision; // Leaf - Detect changes to serialized chunk sections
+     }
+ 
+     @Override
+@@ -277,6 +286,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+             buffer.readFixedSizeLongArray(newData.storage.getRaw());
+             this.data = newData;
+             this.addPresetValues(); // Paper - Anti-Xray - Add preset values (inefficient, but this isn't used by the server)
++            ++this.leaf$packetRevision; // Leaf - Detect changes to serialized chunk sections
+         } finally {
+             this.release();
+         }
