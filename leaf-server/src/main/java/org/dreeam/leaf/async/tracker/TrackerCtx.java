@@ -12,7 +12,11 @@ import net.minecraft.network.protocol.BundlerInfo;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBundlePacket;
+import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
@@ -20,6 +24,7 @@ import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.network.ServerPlayerConnection;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
@@ -34,6 +39,7 @@ import net.minecraft.world.level.saveddata.maps.MapId;
 import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
 import net.minecraft.world.phys.Vec3;
 import org.dreeam.leaf.util.LeafConstants;
+import org.dreeam.leaf.config.modules.network.OptimizeNonFlushPacketSending;
 import org.dreeam.leaf.util.map.AttributeInstanceArrayMap;
 import org.jspecify.annotations.NullMarked;
 
@@ -262,6 +268,11 @@ public final class TrackerCtx {
                 // do not send old entities if it changed dimension
                 continue;
             }
+            final var entityChunk = entity.chunkPosition();
+            if (!world.getChunkSource().chunkMap.isChunkTracked(player, entityChunk.x(), entityChunk.z())
+                || !entity.broadcastToPlayer(player) || !player.getBukkitEntity().canSeeChunkMapUpdatePlayer(entity.getBukkitEntity())) {
+                continue;
+            }
             if (tracker.seenBy.add(connection)) {
                 updated = true;
                 if (callEvent
@@ -422,6 +433,11 @@ public final class TrackerCtx {
         }
         if (!LeafConstants.ASYNC_TRACKER_PROTOCOL_LIB_FIX) {
             Packet<?>[] packetsRaw = list.elements();
+            if (OptimizeNonFlushPacketSending.batchTrackerMovementPackets && list.size() > 1
+                && connection.getClass() == ServerGamePacketListenerImpl.class) {
+                sendMovementRuns((ServerGamePacketListenerImpl) connection, packetsRaw, list.size());
+                return;
+            }
             for (int i = 0, size = list.size(); i < size; i++) {
                 connection.send(packetsRaw[i]);
             }
@@ -438,18 +454,43 @@ public final class TrackerCtx {
         while (end < list.size()) {
             if (list.get(end) instanceof BundlePacket<?> packet) {
                 if (start != end) {
-                    connection.send(new ClientboundBundlePacket((Iterable) list.subList(start, end)));
+                    connection.send(new ClientboundBundlePacket((Iterable) List.copyOf(list.subList(start, end))));
                 }
                 start = end + 1;
                 connection.send(packet);
             } else if (end - start == BundlerInfo.BUNDLE_SIZE_LIMIT) {
-                connection.send(new ClientboundBundlePacket((Iterable) list.subList(start, end)));
+                connection.send(new ClientboundBundlePacket((Iterable) List.copyOf(list.subList(start, end))));
                 start = end;
             }
             end++;
         }
         if (start != end) {
-            connection.send(new ClientboundBundlePacket((Iterable) list.subList(start, end)));
+            connection.send(new ClientboundBundlePacket((Iterable) List.copyOf(list.subList(start, end))));
         }
+    }
+
+    private static void sendMovementRuns(final ServerGamePacketListenerImpl connection, final Packet<?>[] packets, final int size) {
+        for (int start = 0; start < size;) {
+            int end = start + 1;
+            if (isPlainMovementPacket(packets[start])) {
+                while (end < size && isPlainMovementPacket(packets[end])) {
+                    ++end;
+                }
+            }
+            if (end - start < 2 || !connection.leaf$trySendTrackerMovementBatch(packets, start, end)) {
+                for (int i = start; i < end; ++i) {
+                    connection.send(packets[i]);
+                }
+            }
+            start = end;
+        }
+    }
+
+    private static boolean isPlainMovementPacket(final Packet<?> packet) {
+        // Only these exact vanilla packet classes have no dispatch hooks, listeners, or extra packets.
+        final Class<?> type = packet.getClass();
+        return type == ClientboundMoveEntityPacket.Pos.class || type == ClientboundMoveEntityPacket.PosRot.class
+            || type == ClientboundMoveEntityPacket.Rot.class || type == ClientboundRotateHeadPacket.class
+            || type == ClientboundEntityPositionSyncPacket.class || type == ClientboundSetEntityMotionPacket.class;
     }
 }

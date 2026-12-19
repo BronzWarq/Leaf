@@ -67,6 +67,8 @@ public final class MetricsCommand extends PermissionedLeafSubcommand {
             + ", tasks=" + snapshot.trackerTasks()
             + ", entities=" + snapshot.trackerEntities()
             + ", caller-runs=" + snapshot.trackerCallerRuns()));
+        sender.sendMessage(Component.text("  tracker-movement: batches=" + snapshot.trackerMovementBatches()
+            + ", batched-packets=" + snapshot.trackerBatchedMovementPackets()));
         sender.sendMessage(Component.text("  random-tick: runs=" + snapshot.randomTickRuns()
             + ", samples=" + snapshot.randomTickSamples()
             + ", queue-peak=" + snapshot.randomTickQueuePeak()));

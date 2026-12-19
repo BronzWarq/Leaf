@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 11:52:19 +0000
+Subject: [PATCH] Cache tracker chunk delivery and batch movement writes
+
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 0f89368124e7bc804cefd7ade25b95e976445c44..9dd8ea62463c47df8989592ad386185e6c40a7d5 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -185,6 +185,7 @@ public final class NearbyPlayers {
+             private final long version;
+             private final ServerPlayer[] players;
+             private final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<ServerPlayer> membership;
++            private volatile boolean[] chunkDelivery;
+ 
+             private TrackingPlayersSnapshot(final long version, final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<ServerPlayer> source) {
+                 this.version = version;
+@@ -230,6 +231,44 @@ public final class NearbyPlayers {
+             }
+         }
+ 
++        public boolean[] getTrackingChunkDelivery(final TrackingPlayersSnapshot snapshot, final long key) {
++            if (key != this.chunkKey) {
++                return null;
++            }
++            final boolean[] cached = snapshot.chunkDelivery;
++            if (cached != null) {
++                return cached;
++            }
++            synchronized (this.playersTracking) {
++                if (this.trackingPlayersSnapshot != snapshot) {
++                    return null;
++                }
++                if (snapshot.chunkDelivery == null) {
++                    final var loader = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.nearbyPlayers.world).moonrise$getPlayerChunkLoader();
++                    final int x = CoordinateUtils.getChunkX(key);
++                    final int z = CoordinateUtils.getChunkZ(key);
++                    final boolean[] delivered = new boolean[snapshot.players.length];
++                    for (int i = 0; i < delivered.length; ++i) {
++                        delivered[i] = loader.isChunkSent(snapshot.players[i], x, z);
++                    }
++                    snapshot.chunkDelivery = delivered;
++                }
++                return snapshot.chunkDelivery;
++            }
++        }
++
++        public void invalidateTrackingChunkDelivery() {
++            if (this.playersTracking == null) {
++                return;
++            }
++            synchronized (this.playersTracking) {
++                final TrackingPlayersSnapshot snapshot = this.trackingPlayersSnapshot;
++                if (snapshot != null) {
++                    snapshot.chunkDelivery = null;
++                }
++            }
++        }
++
+         // Leaf end - Multithreaded tracker
+ 
+         public ReferenceList<ServerPlayer> getPlayers(final NearbyMapType type) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 34480cea64d59433a334128149a328fcf0b6770d..95c4e1e1ea072a731e7d4d590d1afe4ed51a8108 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -464,6 +464,7 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private void sendChunk(final int chunkX, final int chunkZ) {
+             if (this.sentChunks.add(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
++                this.invalidateTrackingChunkDelivery(chunkX, chunkZ); // Leaf - Cache tracker chunk delivery checks
+                 ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                         .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$addReceivedChunk(this.player);
+ 
+@@ -484,6 +485,7 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private void sendUnloadChunkRaw(final int chunkX, final int chunkZ) {
++            this.invalidateTrackingChunkDelivery(chunkX, chunkZ); // Leaf - Cache tracker chunk delivery checks
+             PlatformHooks.get().onChunkUnWatch(this.world, new ChunkPos(chunkX, chunkZ), this.player);
+             // Note: Check PlayerChunkSender#dropChunk for other logic
+             // Note: drop isAlive() check so that chunks properly unload client-side when the player dies
+@@ -497,6 +499,15 @@ public final class RegionizedPlayerChunkLoader {
+             // Paper end - PlayerChunkUnloadEvent
+         }
+ 
++        private void invalidateTrackingChunkDelivery(final int chunkX, final int chunkZ) {
++            if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled) {
++                final var chunk = ((ChunkSystemServerLevel)this.world).moonrise$getNearbyPlayers().getChunk(chunkX, chunkZ);
++                if (chunk != null) {
++                    chunk.invalidateTrackingChunkDelivery();
++                }
++            }
++        }
++
+         private final SingleUserAreaMap<PlayerChunkLoaderData> broadcastMap = new SingleUserAreaMap<>(this) {
+             @Override
+             protected void addCallback(final PlayerChunkLoaderData parameter, final int chunkX, final int chunkZ) {
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index fb0e965c8f5211d5b82d13a0ee8a7a4882b8037a..98cc6e84576da4cebe46bbb4a0fca2f28129b669 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -532,6 +532,25 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+     // Paper end - Add netty task scheduling helper
+ 
++    // Leaf start - Batch tracker movement writes while the server has flushing suspended
++    public boolean leaf$trySendTrackerMovementBatch(final Packet<?>[] packets, final int from, final int to) {
++        if (!this.isConnected() || this.isPending || this.packetListener.protocol() != ConnectionProtocol.PLAY
++            || !this.pendingActions.isEmpty() || !io.papermc.paper.util.MCUtil.isMainThread()) {
++            return false;
++        }
++        // TrackerCtx reuses its packet lists after scheduling. Own the packet references until Netty writes them.
++        final Packet<?>[] batch = java.util.Arrays.copyOfRange(packets, from, to);
++        this.channel.eventLoop().execute(() -> {
++            for (final Packet<?> packet : batch) {
++                this.doSendPacket(packet, null, false);
++            }
++        });
++        this.sentPackets += batch.length;
++        org.dreeam.leaf.util.HighScaleMetricsRegistry.recordTrackerMovementBatch(batch.length);
++        return true;
++    }
++    // Leaf end - Batch tracker movement writes while the server has flushing suspended
++
+     private void sendPacket(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
+         this.sentPackets++;
+         if (this.channel.eventLoop().inEventLoop()) {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 7b2fb103a9179d52cd95677d77687b23900ebb3e..1c7b89269789d246a910b79b9e5fbb5c70c8febd 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1581,14 +1581,17 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final double ex = this.entity.getX();
+             final double ey = this.entity.getY();
+             final double ez = this.entity.getZ();
+-            final int eChunkX = this.entity.chunkPosition().x();
+-            final int eChunkZ = this.entity.chunkPosition().z();
++            final ChunkPos entityChunkPos = this.entity.chunkPosition();
++            final int eChunkX = entityChunkPos.x();
++            final int eChunkZ = entityChunkPos.z();
++            final ServerPlayer[] candidates = snapshot.players();
++            final boolean[] delivery = chunk.getTrackingChunkDelivery(snapshot, entityChunkPos.longKey());
+             final double effectiveRange = this.getEffectiveRange();
+             final double rangeSqr = effectiveRange * effectiveRange;
+             final double rangeY = level.paperConfig().entities.trackingRangeY.enabled ? level.paperConfig().entities.trackingRangeY.get(this.entity, -1) : -1;
+             final double rangeYSqr = (rangeY > 0.0) ? (rangeY * rangeY) : 0.0;
+-            // Chunk delivery changes the visibility below, but does not change candidate membership.
+-            for (final ServerPlayer player : snapshot.players()) {
++            for (int i = 0; i < candidates.length; ++i) {
++                final ServerPlayer player = candidates[i];
+                 if (player == this.entity) {
+                     continue;
+                 }
+@@ -1597,10 +1600,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 final double dz = playerPos.z - ez;
+                 final double dy = playerPos.y - ey;
+                 final double playerViewDistance = ChunkMap.this.getPlayerViewDistance(player);
+-                final boolean flag = ((dx * dx + dz * dz) <= Math.min(rangeSqr, playerViewDistance * playerViewDistance * 256.0))
++                final boolean flag = (delivery == null || delivery[i])
++                    && ((dx * dx + dz * dz) <= Math.min(rangeSqr, playerViewDistance * playerViewDistance * 256.0))
+                     && ((rangeYSqr == 0.0) || ((dy * dy) <= rangeYSqr))
+                     && this.entity.broadcastToPlayer(player)
+-                    && ChunkMap.this.isChunkTracked(player, eChunkX, eChunkZ)
++                    && (delivery != null || ChunkMap.this.isChunkTracked(player, eChunkX, eChunkZ))
+                     && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(this.entity.getBukkitEntity());
+                 if (flag) {
+                     if (!this.seenBy.contains(player.connection)) {
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index edad1bd673c5913e2339cfa830b6684e21b091e2..10da26cca06c87f15d22f5ea033c65879ca5e475 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -509,7 +509,7 @@ public class ServerEntity {
+             // Paper end - Allow riding players
+             this.lastPassengers = passengers;
+         }
+-        if (!tracker.seenBy.isEmpty() && this.entity instanceof ItemFrame frame /*&& this.tickCount % 10 == 0*/) { // CraftBukkit - moved tickCount below // Paper - Perf: Only tick item frames if players can see it
++        if (this.entity instanceof ItemFrame frame && !tracker.seenBy.isEmpty() /*&& this.tickCount % 10 == 0*/) { // CraftBukkit - moved tickCount below // Paper - Perf: Only tick item frames if players can see it
+             if (this.level.paperConfig().maps.itemFrameCursorUpdateInterval > 0 && this.tickCount % this.level.paperConfig().maps.itemFrameCursorUpdateInterval == 0 && frame.getItem().getItem() instanceof MapItem) { // CraftBukkit - Moved this.tickCounter % 10 logic here so item frames do not enter the other blocks // Paper - Make item frame map cursor update interval configurable
+                 ctx.updateItemFrame(frame);
+             }
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 2bdb335e0a83ff8f756d66ac3ede58479075262f..ce386298e1ad3a7b4cb0714af0cd4ffa5c899f55 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -352,6 +352,11 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         this.connection.flushChannel();
+     }
+ 
++    public boolean leaf$trySendTrackerMovementBatch(final Packet<?>[] packets, final int from, final int to) {
++        return this.suspendFlushingOnServerThread && this.server.isSameThread()
++            && this.connection.leaf$trySendTrackerMovementBatch(packets, from, to);
++    }
++
+     public void send(final Packet<?> packet) {
+         this.send(packet, null);
+     }

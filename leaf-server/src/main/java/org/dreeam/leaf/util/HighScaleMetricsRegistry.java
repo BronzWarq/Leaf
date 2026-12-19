@@ -29,6 +29,8 @@ public final class HighScaleMetricsRegistry {
     private static final LongAdder trackerTasks = new LongAdder();
     private static final LongAdder trackerEntities = new LongAdder();
     private static final LongAdder trackerCallerRuns = new LongAdder();
+    private static final LongAdder trackerMovementBatches = new LongAdder();
+    private static final LongAdder trackerBatchedMovementPackets = new LongAdder();
     private static final LongAdder randomTickRuns = new LongAdder();
     private static final LongAdder randomTickSamples = new LongAdder();
     private static final AtomicInteger randomTickQueuePeak = new AtomicInteger();
@@ -115,6 +117,13 @@ public final class HighScaleMetricsRegistry {
         }
     }
 
+    public static void recordTrackerMovementBatch(final int size) {
+        if (HighScaleMetrics.enabled) {
+            trackerMovementBatches.increment();
+            trackerBatchedMovementPackets.add(size);
+        }
+    }
+
     public static void recordRandomTick(final int samples) {
         if (!HighScaleMetrics.enabled) {
             return;
@@ -195,6 +204,8 @@ public final class HighScaleMetricsRegistry {
             trackerTasks.sum(),
             trackerEntities.sum(),
             trackerCallerRuns.sum(),
+            trackerMovementBatches.sum(),
+            trackerBatchedMovementPackets.sum(),
             randomTickRuns.sum(),
             randomTickSamples.sum(),
             randomTickQueuePeak.get(),
@@ -232,6 +243,8 @@ public final class HighScaleMetricsRegistry {
         trackerTasks.reset();
         trackerEntities.reset();
         trackerCallerRuns.reset();
+        trackerMovementBatches.reset();
+        trackerBatchedMovementPackets.reset();
         randomTickRuns.reset();
         randomTickSamples.reset();
         randomTickQueuePeak.set(0);
@@ -272,6 +285,8 @@ public final class HighScaleMetricsRegistry {
         long trackerTasks,
         long trackerEntities,
         long trackerCallerRuns,
+        long trackerMovementBatches,
+        long trackerBatchedMovementPackets,
         long randomTickRuns,
         long randomTickSamples,
         int randomTickQueuePeak,

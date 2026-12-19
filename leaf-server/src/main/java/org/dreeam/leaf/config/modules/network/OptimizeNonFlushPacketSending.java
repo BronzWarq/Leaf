@@ -10,6 +10,7 @@ public class OptimizeNonFlushPacketSending extends ConfigModule {
     }
 
     public static boolean enabled = false;
+    public static volatile boolean batchTrackerMovementPackets;
 
     @Override
     public void onLoaded() {
@@ -30,5 +31,9 @@ public class OptimizeNonFlushPacketSending extends ConfigModule {
                 
                 需要重启服务器才能生效."""));
         enabled |= org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.optimizeNonFlushPacketSending;
+        batchTrackerMovementPackets = globalConfig.getBoolean(basePath() + ".batch-tracker-movement-packets", false,
+            globalConfig.pickStringRegionBased(
+                "Queue consecutive entity movement packets in one Netty task per recipient. Leave disabled when plugins depend on intercepting individual send calls.",
+                "将同一接收者的连续实体移动包放入一个 Netty 任务。依赖逐次拦截发送的插件应保持此功能关闭。"));
     }
 }
