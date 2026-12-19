@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 14:53:46 +0000
+Subject: [PATCH] Reuse empty nearby-player list indexes
+
+Inspired by VMP AreaMap recycling. Keep published list objects, arrays and async tracker snapshots out of the pool.
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 9dd8ea62463c47df8989592ad386185e6c40a7d5..fc5fdf8fcbffa6b82cc9167cde1f3d9798109b43 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -59,6 +59,7 @@ public final class NearbyPlayers {
+     public static final int GENERAL_REALLY_SMALL_AREA_VIEW_DISTANCE_BLOCKS = (GENERAL_REALLY_SMALL_VIEW_DISTANCE << 4);
+ 
+     private final ServerLevel world;
++    private final ReferenceList.IndexPool<ServerPlayer> playerIndexPool = new ReferenceList.IndexPool<>(); // Leaf - Reuse detached nearby-player indexes
+     private final Reference2ReferenceOpenHashMap<ServerPlayer, TrackedPlayer[]> players = new Reference2ReferenceOpenHashMap<>();
+     private final Long2ReferenceOpenHashMap<TrackedChunk> byChunk = new Long2ReferenceOpenHashMap<>();
+     private final Long2ReferenceOpenHashMap<ReferenceList<ServerPlayer>>[] directByChunk = new Long2ReferenceOpenHashMap[TOTAL_MAP_TYPES];
+@@ -291,7 +292,7 @@ public final class NearbyPlayers {
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+             if (list == null) {
+                 ++this.nonEmptyLists;
+-                final ReferenceList<ServerPlayer> players = (this.players[idx] = new ReferenceList<>(EMPTY_PLAYERS_ARRAY));
++                final ReferenceList<ServerPlayer> players = (this.players[idx] = this.nearbyPlayers.playerIndexPool.acquire(EMPTY_PLAYERS_ARRAY)); // Leaf - Reuse detached nearby-player indexes
+                 this.nearbyPlayers.directByChunk[idx].put(this.chunkKey, players);
+                 players.add(player);
+                 return;
+@@ -328,6 +329,7 @@ public final class NearbyPlayers {
+                 this.players[idx] = null;
+                 this.nearbyPlayers.directByChunk[idx].remove(this.chunkKey);
+                 --this.nonEmptyLists;
++                this.nearbyPlayers.playerIndexPool.releaseEmpty(list); // Leaf - Reuse detached nearby-player indexes
+             }
+         }
+     }

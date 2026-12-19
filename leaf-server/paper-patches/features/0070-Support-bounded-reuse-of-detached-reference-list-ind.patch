@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 14:53:46 +0000
+Subject: [PATCH] Support bounded reuse of detached reference list indexes
+
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+index 5a46a5eb0fea9e684acdb68a6a5926f8c13eb505..17c87a0f4dfadcce4e515db6868e859504454415 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+@@ -1,13 +1,14 @@
+ package ca.spottedleaf.moonrise.common.list;
+ 
+ import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
++import java.util.ArrayDeque;
+ import java.util.Arrays;
+ import java.util.Iterator;
+ import java.util.NoSuchElementException;
+ 
+ public final class ReferenceList<E> implements Iterable<E> {
+ 
+-    private final Reference2IntOpenHashMap<E> referenceToIndex;
++    private Reference2IntOpenHashMap<E> referenceToIndex; // Leaf - Reuse detached nearby-player indexes
+     private E[] references;
+     private int count;
+ 
+@@ -16,11 +17,52 @@ public final class ReferenceList<E> implements Iterable<E> {
+     }
+ 
+     public ReferenceList(final E[] referenceArray) {
+-        this.references = referenceArray;
+-        this.referenceToIndex = new Reference2IntOpenHashMap<>(2, 0.8f);
+-        this.referenceToIndex.defaultReturnValue(Integer.MIN_VALUE);
++        this(referenceArray, 0, createIndex());
+     }
+ 
++    private static <E> Reference2IntOpenHashMap<E> createIndex() {
++        final Reference2IntOpenHashMap<E> index = new Reference2IntOpenHashMap<>(2, 0.8f);
++        index.defaultReturnValue(Integer.MIN_VALUE);
++        return index;
++    }
++
++    // Leaf start - Reuse detached nearby-player indexes
++    // Pools belong to the world thread. Backing arrays and list instances may be exposed to their callers.
++    public static final class IndexPool<E> {
++        private static final int MAX_RETAINED_INDEXES = 256;
++        private static final int MAX_RETAINED_CAPACITY = 64;
++        private final ArrayDeque<PooledIndex<E>> indexes = new ArrayDeque<>();
++
++        public ReferenceList<E> acquire(final E[] emptyArray) {
++            final PooledIndex<E> reused = this.indexes.pollFirst();
++            return new ReferenceList<>(emptyArray, 0, reused == null ? new PooledIndex<>() : reused);
++        }
++
++        public void releaseEmpty(final ReferenceList<E> list) {
++            if (list.count != 0) {
++                throw new IllegalStateException("Cannot recycle the index of a non-empty reference list");
++            }
++            if (list.referenceToIndex instanceof PooledIndex<E> index) {
++                list.referenceToIndex = null;
++                if (index.capacity() <= MAX_RETAINED_CAPACITY && this.indexes.size() < MAX_RETAINED_INDEXES) {
++                    this.indexes.addFirst(index);
++                }
++            }
++        }
++
++        private static final class PooledIndex<E> extends Reference2IntOpenHashMap<E> {
++            private PooledIndex() {
++                super(2, 0.8f);
++                this.defaultReturnValue(Integer.MIN_VALUE);
++            }
++
++            private int capacity() {
++                return this.n;
++            }
++        }
++    }
++    // Leaf end - Reuse detached nearby-player indexes
++
+     private ReferenceList(final E[] references, final int count, final Reference2IntOpenHashMap<E> referenceToIndex) {
+         this.references = references;
+         this.count = count;
+@@ -28,7 +70,8 @@ public final class ReferenceList<E> implements Iterable<E> {
+     }
+ 
+     public ReferenceList<E> copy() {
+-        return new ReferenceList<>(this.references.clone(), this.count, this.referenceToIndex.clone());
++        final Reference2IntOpenHashMap<E> index = this.referenceToIndex;
++        return new ReferenceList<>(this.references.clone(), this.count, index == null ? createIndex() : index.clone());
+     }
+ 
+     public int size() {
+@@ -36,11 +79,16 @@ public final class ReferenceList<E> implements Iterable<E> {
+     }
+ 
+     public boolean contains(final E obj) {
+-        return this.referenceToIndex.containsKey(obj);
++        final Reference2IntOpenHashMap<E> index = this.referenceToIndex;
++        return index != null && index.containsKey(obj);
+     }
+ 
+     public boolean remove(final E obj) {
+-        final int index = this.referenceToIndex.removeInt(obj);
++        final Reference2IntOpenHashMap<E> indices = this.referenceToIndex;
++        if (indices == null) {
++            return false;
++        }
++        final int index = indices.removeInt(obj);
+         if (index == Integer.MIN_VALUE) {
+             return false;
+         }
+@@ -52,7 +100,7 @@ public final class ReferenceList<E> implements Iterable<E> {
+             // Move the element that was at 'endIndex' (the old tail) to 'index'.
+             final E end = (E)this.references[endIndex];
+             // not empty after this call
+-            this.referenceToIndex.put(end, index); // update index
++            indices.put(end, index); // update index
+             this.references[index] = end;
+         }
+         // Null out the slot at 'endIndex'.
+@@ -65,7 +113,11 @@ public final class ReferenceList<E> implements Iterable<E> {
+ 
+     public boolean add(final E obj) {
+         final int count = this.count;
+-        final int currIndex = this.referenceToIndex.putIfAbsent(obj, count);
++        Reference2IntOpenHashMap<E> indices = this.referenceToIndex;
++        if (indices == null) {
++            this.referenceToIndex = indices = createIndex();
++        }
++        final int currIndex = indices.putIfAbsent(obj, count);
+ 
+         if (currIndex != Integer.MIN_VALUE) {
+             return false; // already in this list
+@@ -104,7 +156,10 @@ public final class ReferenceList<E> implements Iterable<E> {
+     }
+ 
+     public void clear() {
+-        this.referenceToIndex.clear();
++        final Reference2IntOpenHashMap<E> index = this.referenceToIndex;
++        if (index != null) {
++            index.clear();
++        }
+         Arrays.fill(this.references, 0, this.count, null);
+         this.count = 0;
+     }
