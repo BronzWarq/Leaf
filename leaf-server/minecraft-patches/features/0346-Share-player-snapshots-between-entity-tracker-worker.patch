@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 10:52:33 +0000
+Subject: [PATCH] Share player snapshots between entity tracker workers
+
+Build the viewer candidate array once per chunk membership change. Workers scan it without holding the membership monitor while chunk delivery still updates the tracking epoch.
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 82b3a42b2d7d9d027596b00af328e060843c87c9..74d7c0e51541dfed52def04877727a986466eba4 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -164,8 +164,9 @@ public final class NearbyPlayers {
+         private int nonEmptyLists;
+         private long updateCount;
+ 
+-        public final it.unimi.dsi.fastutil.objects.ReferenceSet<ServerPlayer> playersTracking = org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled ? it.unimi.dsi.fastutil.objects.ReferenceSets.synchronize(new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(1)) : null; // Leaf - Multithreaded tracker
+-        public final java.util.concurrent.atomic.AtomicLong trackingUpdateCountAtomic = org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled ? new java.util.concurrent.atomic.AtomicLong(0) : null; // Leaf - Multithreaded tracker
++        private final it.unimi.dsi.fastutil.objects.ReferenceSet<ServerPlayer> playersTracking = org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled ? new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(1) : null; // Leaf - Multithreaded tracker
++        private final java.util.concurrent.atomic.AtomicLong trackingUpdateCount = this.playersTracking == null ? null : new java.util.concurrent.atomic.AtomicLong();
++        private volatile ServerPlayer[] trackingPlayersSnapshot;
+         public TrackedChunk(final long chunkKey, final NearbyPlayers nearbyPlayers) {
+             this.chunkKey = chunkKey;
+             this.nearbyPlayers = nearbyPlayers;
+@@ -181,7 +182,31 @@ public final class NearbyPlayers {
+ 
+         // Leaf start - Multithreaded tracker
+         public long getAtomicUpdateCount() {
+-            return this.trackingUpdateCountAtomic.get() | 0x1000000000000000L;
++            return this.trackingUpdateCount.get() | 0x1000000000000000L;
++        }
++
++        public void markTrackingChanged() {
++            this.trackingUpdateCount.incrementAndGet();
++        }
++
++        // All tracker workers scanning this chunk share one read-only array per membership change.
++        public ServerPlayer[] getTrackingPlayersSnapshot() {
++            final ServerPlayer[] snapshot = this.trackingPlayersSnapshot;
++            if (snapshot != null) {
++                return snapshot;
++            }
++            synchronized (this.playersTracking) {
++                if (this.trackingPlayersSnapshot == null) {
++                    this.trackingPlayersSnapshot = this.playersTracking.toArray(EMPTY_PLAYERS_ARRAY);
++                }
++                return this.trackingPlayersSnapshot;
++            }
++        }
++
++        public boolean hasTrackingPlayer(final ServerPlayer player) {
++            synchronized (this.playersTracking) {
++                return this.playersTracking.contains(player);
++            }
+         }
+         // Leaf end - Multithreaded tracker
+ 
+@@ -194,9 +219,12 @@ public final class NearbyPlayers {
+ 
+             final int idx = type.ordinal();
+             // Leaf start - Multithreaded tracker
+-            if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled && idx == NearbyMapType.VIEW_DISTANCE.ordinal()) {
+-                this.trackingUpdateCountAtomic.getAndIncrement();
+-                this.playersTracking.add(player);
++            if (this.playersTracking != null && type == NearbyMapType.VIEW_DISTANCE) {
++                synchronized (this.playersTracking) {
++                    this.playersTracking.add(player);
++                    this.trackingPlayersSnapshot = null;
++                    this.markTrackingChanged();
++                }
+             }
+             // Leaf end - Multithreaded tracker
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+@@ -218,9 +246,12 @@ public final class NearbyPlayers {
+ 
+             final int idx = type.ordinal();
+             // Leaf start - Multithreaded tracker
+-            if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled && type == NearbyMapType.VIEW_DISTANCE) {
+-                this.trackingUpdateCountAtomic.getAndIncrement();
+-                this.playersTracking.remove(player);
++            if (this.playersTracking != null && type == NearbyMapType.VIEW_DISTANCE) {
++                synchronized (this.playersTracking) {
++                    this.playersTracking.remove(player);
++                    this.trackingPlayersSnapshot = null;
++                    this.markTrackingChanged();
++                }
+             }
+             // Leaf end - Multithreaded tracker
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 5dfb6bf3ad70651e76fef1b7c3528aa403dff17d..bff1779f819caef551fa7b55850fc618d0dff720 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -475,7 +475,7 @@ public final class RegionizedPlayerChunkLoader {
+                 if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled) {
+                     ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk trackedChunk = chunk.moonrise$getChunkHolder().holderData.nearbyPlayers;
+                     if (trackedChunk != null) {
+-                        trackedChunk.trackingUpdateCountAtomic.getAndIncrement();
++                        trackedChunk.markTrackingChanged();
+                     }
+                 }
+                 // Leaf end - Multithreaded tracker
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index b60a76955f8320500970dba8948d1170a30c2d0b..70f401a3f73a68b13d01972e83c7223b6727cd31 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1564,7 +1564,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         // Leaf start - Multithreaded tracker
+         public final boolean leaf$tick(final org.dreeam.leaf.async.tracker.TrackerCtx ctx, final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk chunk) {
+-            if (chunk == null || chunk.playersTracking.isEmpty()) {
++            final long currChunkUpdate = chunk == null ? -1L : chunk.getAtomicUpdateCount();
++            final ServerPlayer[] players = chunk == null ? null : chunk.getTrackingPlayersSnapshot();
++            if (players == null || players.length == 0) {
+                 this.lastChunkUpdate = -1L;
+                 this.lastTrackedChunk = null;
+                 for (final ServerPlayerConnection conn : this.seenBy()) {
+@@ -1573,8 +1575,6 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 return false;
+             }
+ 
+-            final it.unimi.dsi.fastutil.objects.ReferenceSet<ServerPlayer> players = chunk.playersTracking;
+-            final long currChunkUpdate = chunk.getAtomicUpdateCount();
+             final boolean chunkStateChanged = this.lastChunkUpdate != currChunkUpdate || this.lastTrackedChunk != chunk;
+             this.lastChunkUpdate = currChunkUpdate;
+             this.lastTrackedChunk = chunk;
+@@ -1588,28 +1588,26 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final double rangeSqr = effectiveRange * effectiveRange;
+             final double rangeY = level.paperConfig().entities.trackingRangeY.enabled ? level.paperConfig().entities.trackingRangeY.get(this.entity, -1) : -1;
+             final double rangeYSqr = (rangeY > 0.0) ? (rangeY * rangeY) : 0.0;
+-            synchronized (players) {
+-                for (ServerPlayer player : players) {
+-                    if (player == this.entity) {
+-                        continue;
+-                    }
+-                    Vec3 playerPos = player.position();
+-                    final double dx = playerPos.x - ex;
+-                    final double dz = playerPos.z - ez;
+-                    final double dy = playerPos.y - ey;
+-                    final double playerViewDistance = ChunkMap.this.getPlayerViewDistance(player);
+-                    final boolean flag = ((dx * dx + dz * dz) <= Math.min(rangeSqr, playerViewDistance * playerViewDistance * 256.0))
+-                        && ((rangeYSqr == 0.0) || ((dy * dy) <= rangeYSqr))
+-                        && this.entity.broadcastToPlayer(player)
+-                        && ChunkMap.this.isChunkTracked(player, eChunkX, eChunkZ)
+-                        && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(this.entity.getBukkitEntity());
+-                    if (flag) {
+-                        if (!this.seenBy.contains(player.connection)) {
+-                            ctx.collectStartSeenByPlayer(player.connection, this);
+-                        }
+-                    } else if (this.seenBy.contains(player.connection)) {
+-                        ctx.collectStopSeenByPlayer(player.connection, this);
++            for (final ServerPlayer player : players) {
++                if (player == this.entity) {
++                    continue;
++                }
++                final Vec3 playerPos = player.position();
++                final double dx = playerPos.x - ex;
++                final double dz = playerPos.z - ez;
++                final double dy = playerPos.y - ey;
++                final double playerViewDistance = ChunkMap.this.getPlayerViewDistance(player);
++                final boolean flag = ((dx * dx + dz * dz) <= Math.min(rangeSqr, playerViewDistance * playerViewDistance * 256.0))
++                    && ((rangeYSqr == 0.0) || ((dy * dy) <= rangeYSqr))
++                    && this.entity.broadcastToPlayer(player)
++                    && ChunkMap.this.isChunkTracked(player, eChunkX, eChunkZ)
++                    && player.getBukkitEntity().canSeeChunkMapUpdatePlayer(this.entity.getBukkitEntity());
++                if (flag) {
++                    if (!this.seenBy.contains(player.connection)) {
++                        ctx.collectStartSeenByPlayer(player.connection, this);
+                     }
++                } else if (this.seenBy.contains(player.connection)) {
++                    ctx.collectStopSeenByPlayer(player.connection, this);
+                 }
+             }
+             if (!chunkStateChanged) {
+@@ -1617,7 +1615,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             }
+             for (final ServerPlayerConnection conn : this.seenBy()) {
+                 final ServerPlayer player = conn.getPlayer();
+-                if (!players.contains(player)) {
++                if (!chunk.hasTrackingPlayer(player)) {
+                     ctx.collectStopSeenByPlayer(conn, this);
+                 }
+             }
