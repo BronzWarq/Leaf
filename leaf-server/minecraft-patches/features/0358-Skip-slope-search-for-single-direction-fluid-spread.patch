@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 15:27:39 +0000
+Subject: [PATCH] Skip slope search for single-direction fluid spread
+
+Adapt the Lithium single-direction idea while retaining Paper no-load checks and the Leaf branching search.
+
+diff --git a/net/minecraft/world/level/material/FlowingFluid.java b/net/minecraft/world/level/material/FlowingFluid.java
+index 7ebd7c33cac817f1258c26e96729c742de31e3da..453eee56fd4d710fd68bfe36478b6f898fd8b9fb 100644
+--- a/net/minecraft/world/level/material/FlowingFluid.java
++++ b/net/minecraft/world/level/material/FlowingFluid.java
+@@ -520,46 +520,66 @@ public abstract class FlowingFluid extends Fluid {
+ 
+     protected Map<Direction, FluidState> getSpread(final ServerLevel level, final BlockPos pos, final BlockState state) {
+         int lowest = 1000;
+-        Map<Direction, FluidState> result = Maps.newEnumMap(Direction.class);
++        final Map<Direction, FluidState> result = Maps.newEnumMap(Direction.class);
+         FlowingFluid.SpreadContext context = null;
++        Direction firstDirection = null;
++        BlockPos firstPos = null;
++        BlockState firstState = null;
++        FluidState firstFluid = null;
++
++        for (final Direction direction : Direction.Plane.HORIZONTAL.faces) { // Pluto - Expose Direction$Plane's faces
++            final BlockPos testPos = pos.relative(direction);
++            final BlockState testState = level.getBlockStateIfLoaded(testPos); // Paper - Prevent chunk loading from fluid flowing
++            if (testState == null || !this.canMaybePassThrough(level, pos, state, direction, testPos, testState, testState.getFluidState())) {
++                continue;
++            }
++            final FluidState newFluid = this.getNewLiquid(level, testPos, testState);
++            if (!canHoldSpecificFluid(level, testPos, testState, newFluid.getType())) {
++                continue;
++            }
+ 
+-        for (Direction direction : Direction.Plane.HORIZONTAL.faces) { // Pluto - Expose Direction$Plane's faces
+-            BlockPos testPos = pos.relative(direction);
+-            BlockState testState = level.getBlockStateIfLoaded(testPos); // Paper - Prevent chunk loading from fluid flowing
+-            if (testState == null) continue; // Paper - Prevent chunk loading from fluid flowing
+-            FluidState testFluidState = testState.getFluidState();
+-            if (this.canMaybePassThrough(level, pos, state, direction, testPos, testState, testFluidState)) {
+-                FluidState newFluid = this.getNewLiquid(level, testPos, testState);
+-                if (canHoldSpecificFluid(level, testPos, testState, newFluid.getType())) {
+-                    if (context == null) {
+-                        context = new FlowingFluid.SpreadContext(level, pos);
+-                    }
+-
+-                    int distance;
+-                    if (context.isHole(testPos)) {
+-                        distance = 0;
+-                    } else {
+-                        distance = this.getSlopeDistance(level, testPos, 1, direction.getOpposite(), testState, context);
+-                    }
+-
+-                    if (distance < lowest) {
+-                        result.clear();
+-                    }
+-
+-                    if (distance <= lowest) {
+-                        if (testFluidState.canBeReplacedWith(level, testPos, newFluid.getType(), direction)) {
+-                            result.put(direction, newFluid);
+-                        }
+-
+-                        lowest = distance;
+-                    }
+-                }
++            // Leaf - Only compare slopes when more than one direction can take this fluid.
++            if (firstDirection == null) {
++                firstDirection = direction;
++                firstPos = testPos;
++                firstState = testState;
++                firstFluid = newFluid;
++                continue;
+             }
++            if (context == null) {
++                context = new FlowingFluid.SpreadContext(level, pos);
++                lowest = this.considerSpread(level, context, result, lowest, firstDirection, firstPos, firstState, firstFluid);
++            }
++            lowest = this.considerSpread(level, context, result, lowest, direction, testPos, testState, newFluid);
+         }
+ 
++        if (context == null && firstDirection != null) {
++            if (this.getSlopeFindDistance(level) > lowest) {
++                // Keep the original depth cutoff for fluids with unusually large search radii.
++                this.considerSpread(level, new FlowingFluid.SpreadContext(level, pos), result, lowest, firstDirection, firstPos, firstState, firstFluid);
++            } else if (firstState.getFluidState().canBeReplacedWith(level, firstPos, firstFluid.getType(), firstDirection)) {
++                result.put(firstDirection, firstFluid);
++            }
++        }
+         return result;
+     }
+ 
++    private int considerSpread(final ServerLevel level, final FlowingFluid.SpreadContext context,
++                               final Map<Direction, FluidState> result, final int lowest, final Direction direction,
++                               final BlockPos pos, final BlockState state, final FluidState fluid) {
++        final int distance = context.isHole(pos) ? 0 : this.getSlopeDistance(level, pos, 1, direction.getOpposite(), state, context);
++        if (distance < lowest) {
++            result.clear();
++        }
++        if (distance <= lowest) {
++            if (state.getFluidState().canBeReplacedWith(level, pos, fluid.getType(), direction)) {
++                result.put(direction, fluid);
++            }
++            return distance;
++        }
++        return lowest;
++    }
++
+     public static boolean canHoldAnyFluid(final BlockState state) {
+         Block block = state.getBlock();
+         return block instanceof LiquidBlockContainer || state.is(BlockTags.WASHED_AWAY_BY_FLUIDS);
