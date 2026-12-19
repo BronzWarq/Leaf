@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 17:16:08 +0000
+Subject: [PATCH] Return unused chunk send allocations when neighbours are
+ pending
+
+Charge only packets sent under the server rate limiter. An unfinished chunk or an aborted post-processing cycle keeps its unused budget for the next eligible send.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 787f9bdcb065a494d7e9ff1c6b0cdcd67c98ac1b..75b0159feba2f782c3e987e25976eab3296bfd16 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -1189,10 +1189,11 @@ public final class RegionizedPlayerChunkLoader {
+                 return true;
+             }
+ 
++            long unspent = 0L;
+             try {
+                 final long maxSends = Math.min(MAX_RATE, Math.min(this.sendQueue.size(), clientBudget));
+                 final long maxSendsThisTick = this.chunkSendLimiter.takeAllocation(maxSends);
+-                // Keep the existing server rate cap even when not all queued chunks are ready.
++                unspent = maxSendsThisTick;
+                 for (long i = 0; i < maxSendsThisTick; ++i) {
+                     final LevelChunk chunk = this.takeReadyChunkToSend(); // Leaf - Let ready chunks pass unfinished neighbours
+                     if (chunk == null) {
+@@ -1216,6 +1217,7 @@ public final class RegionizedPlayerChunkLoader {
+                     if (clientAware) {
+                         chunkSender.leaf$recordMoonriseChunk(listener);
+                     }
++                    --unspent;
+                     this.sendChunk(pendingSend.x(), pendingSend.z());
+ 
+                     if (this.removed) {
+@@ -1225,6 +1227,9 @@ public final class RegionizedPlayerChunkLoader {
+                 }
+                 return true;
+             } finally {
++                if (unspent != 0L) {
++                    this.chunkSendLimiter.returnUnused(unspent);
++                }
+                 if (clientAware) {
+                     chunkSender.leaf$finishMoonriseBatch(listener);
+                 }
