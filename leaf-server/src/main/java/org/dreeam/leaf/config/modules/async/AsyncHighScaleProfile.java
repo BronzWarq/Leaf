@@ -34,6 +34,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static boolean clientAwareChunkSending;
     public static boolean sharedChunkPacketSnapshots;
     public static boolean elytraChunkPriority;
+    public static int pendingChunkWriteLimit;
 
     @Override
     public void onLoaded() {
@@ -131,6 +132,11 @@ public final class AsyncHighScaleProfile extends ConfigModule {
             globalConfig.pickStringRegionBased(
                 "Prefer nearby chunks in the player's direction of flight while gliding, within the existing chunk and rate limits.",
                 "使用鞘翅滑翔时，在现有区块和速率限制内优先处理飞行方向附近的区块。")) && enabled;
+        final int writeLimit = globalConfig.getInt(basePath() + ".pending-chunk-write-limit", 256,
+            globalConfig.pickStringRegionBased(
+                "Per-world soft limit for pending chunk writes. At the limit, background autosaves wait and overdue chunks still advance. 0 disables the limit.",
+                "每个世界待写入区块的软限制。达到限制后，后台自动保存会等待，逾期区块仍会继续保存。0 表示关闭。"));
+        pendingChunkWriteLimit = enabled ? Math.max(0, writeLimit) : 0;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,
