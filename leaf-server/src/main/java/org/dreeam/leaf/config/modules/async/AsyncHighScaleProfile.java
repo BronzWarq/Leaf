@@ -35,6 +35,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static boolean sharedChunkPacketSnapshots;
     public static boolean elytraChunkPriority;
     public static int pendingChunkWriteLimit;
+    public static boolean onDemandGeneralNearbyPlayers;
 
     @Override
     public void onLoaded() {
@@ -137,6 +138,10 @@ public final class AsyncHighScaleProfile extends ConfigModule {
                 "Per-world soft limit for pending chunk writes. At the limit, background autosaves wait and overdue chunks still advance. 0 disables the limit.",
                 "每个世界待写入区块的软限制。达到限制后，后台自动保存会等待，逾期区块仍会继续保存。0 表示关闭。"));
         pendingChunkWriteLimit = enabled ? Math.max(0, writeLimit) : 0;
+        onDemandGeneralNearbyPlayers = globalConfig.getBoolean(basePath() + ".on-demand-general-nearby-players", true,
+            globalConfig.pickStringRegionBased(
+                "Look up the broad nearby-player lists on demand. The spawn, simulation and view indexes remain current. Requires a restart.",
+                "按需查询通用附近玩家列表，生成、模拟和视距索引仍实时更新。修改后需要重启。")) && enabled;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,

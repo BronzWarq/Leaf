@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 17:21:25 +0000
+Subject: [PATCH] Avoid maintaining broad nearby-player lists during movement
+
+Use the existing spawn index for the 33-block spawner check. Keep ticking, view and spawning indexes up to date and resolve broad queries directly from tracked player positions when requested.
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index fc5fdf8fcbffa6b82cc9167cde1f3d9798109b43..4ae8710a816087ae156540c5f099355b5255c675 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -59,6 +59,8 @@ public final class NearbyPlayers {
+     public static final int GENERAL_REALLY_SMALL_AREA_VIEW_DISTANCE_BLOCKS = (GENERAL_REALLY_SMALL_VIEW_DISTANCE << 4);
+ 
+     private final ServerLevel world;
++    private final boolean onDemandGeneralMaps;
++    private final int firstEagerMap;
+     private final ReferenceList.IndexPool<ServerPlayer> playerIndexPool = new ReferenceList.IndexPool<>(); // Leaf - Reuse detached nearby-player indexes
+     private final Reference2ReferenceOpenHashMap<ServerPlayer, TrackedPlayer[]> players = new Reference2ReferenceOpenHashMap<>();
+     private final Long2ReferenceOpenHashMap<TrackedChunk> byChunk = new Long2ReferenceOpenHashMap<>();
+@@ -71,6 +73,8 @@ public final class NearbyPlayers {
+ 
+     public NearbyPlayers(final ServerLevel world) {
+         this.world = world;
++        this.onDemandGeneralMaps = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.onDemandGeneralNearbyPlayers;
++        this.firstEagerMap = this.onDemandGeneralMaps ? NearbyMapType.TICK_VIEW_DISTANCE.ordinal() : 0;
+     }
+ 
+     public void addPlayer(final ServerPlayer player) {
+@@ -81,7 +85,7 @@ public final class NearbyPlayers {
+ 
+         final ChunkPos chunk = player.chunkPosition();
+ 
+-        for (int i = 0; i < TOTAL_MAP_TYPES; ++i) {
++        for (int i = this.firstEagerMap; i < TOTAL_MAP_TYPES; ++i) {
+             // use 0 for default, will be updated by tickPlayer
+             (newTrackers[i] = new TrackedPlayer(player, MAP_TYPES[i])).add(chunk.x(), chunk.z(), 0);
+         }
+@@ -96,8 +100,8 @@ public final class NearbyPlayers {
+             return; // May be called during teleportation before the player is actually placed
+         }
+ 
+-        for (final TrackedPlayer tracker : players) {
+-            tracker.remove();
++        for (int i = this.firstEagerMap; i < players.length; ++i) {
++            players[i].remove();
+         }
+     }
+ 
+@@ -119,40 +123,92 @@ public final class NearbyPlayers {
+ 
+         final ChunkPos chunk = player.chunkPosition();
+ 
+-        players[NearbyMapType.GENERAL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_AREA_VIEW_DISTANCE);
+-        players[NearbyMapType.GENERAL_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_SMALL_VIEW_DISTANCE);
+-        players[NearbyMapType.GENERAL_REALLY_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_REALLY_SMALL_VIEW_DISTANCE);
++        if (!this.onDemandGeneralMaps) {
++            players[NearbyMapType.GENERAL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_AREA_VIEW_DISTANCE);
++            players[NearbyMapType.GENERAL_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_SMALL_VIEW_DISTANCE);
++            players[NearbyMapType.GENERAL_REALLY_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_REALLY_SMALL_VIEW_DISTANCE);
++        }
+         players[NearbyMapType.TICK_VIEW_DISTANCE.ordinal()].update(chunk.x(), chunk.z(), PlatformHooks.get().getTickViewDistance(player));
+         players[NearbyMapType.VIEW_DISTANCE.ordinal()].update(chunk.x(), chunk.z(), PlatformHooks.get().getViewDistance(player));
+         players[NearbyMapType.SPAWN_RANGE.ordinal()].update(chunk.x(), chunk.z(), ChunkTickConstants.PLAYER_SPAWN_TRACK_RANGE); // Moonrise - chunk tick iteration
+     }
+ 
+     public TrackedChunk getChunk(final ChunkPos pos) {
+-        return this.byChunk.get(pos.longKey()); // Leaf - Cache chunk key
++        return this.getChunk(pos.x(), pos.z());
+     }
+ 
+     public TrackedChunk getChunk(final BlockPos pos) {
+-        return this.byChunk.get(CoordinateUtils.getChunkKey(pos));
++        return this.getChunk(pos.getX() >> 4, pos.getZ() >> 4);
+     }
+ 
+     public TrackedChunk getChunk(final int chunkX, final int chunkZ) {
++        final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        final TrackedChunk chunk = this.byChunk.get(key);
++        if (chunk != null || !this.onDemandGeneralMaps) {
++            return chunk;
++        }
++        return this.hasGeneralPlayers(chunkX, chunkZ) ? new TrackedChunk(key, this) : null;
++    }
++
++    public TrackedChunk leaf$getIndexedChunk(final int chunkX, final int chunkZ) {
+         return this.byChunk.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+     }
+ 
+     public ReferenceList<ServerPlayer> getPlayers(final BlockPos pos, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(CoordinateUtils.getChunkKey(pos));
++        return this.getPlayersByBlock(pos.getX(), pos.getZ(), type);
+     }
+ 
+     public ReferenceList<ServerPlayer> getPlayers(final ChunkPos pos, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(pos.longKey()); // Leaf - Cache chunk key
++        return this.getPlayersForKey(pos.longKey(), type);
+     }
+ 
+     public ReferenceList<ServerPlayer> getPlayersByChunk(final int chunkX, final int chunkZ, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        return this.getPlayersForKey(CoordinateUtils.getChunkKey(chunkX, chunkZ), type);
+     }
+ 
+     public ReferenceList<ServerPlayer> getPlayersByBlock(final int blockX, final int blockZ, final NearbyMapType type) {
+-        return this.directByChunk[type.ordinal()].get(CoordinateUtils.getChunkKey(blockX >> 4, blockZ >> 4));
++        return this.getPlayersByChunk(blockX >> 4, blockZ >> 4, type);
++    }
++
++    private ReferenceList<ServerPlayer> getPlayersForKey(final long key, final NearbyMapType type) {
++        if (type.ordinal() < this.firstEagerMap) {
++            return this.findGeneralPlayers(key, type);
++        }
++        return this.directByChunk[type.ordinal()].get(key);
++    }
++
++    private ReferenceList<ServerPlayer> findGeneralPlayers(final long key, final NearbyMapType type) {
++        final int distance = switch (type) {
++            case GENERAL -> GENERAL_AREA_VIEW_DISTANCE;
++            case GENERAL_SMALL -> GENERAL_SMALL_VIEW_DISTANCE;
++            case GENERAL_REALLY_SMALL -> GENERAL_REALLY_SMALL_VIEW_DISTANCE;
++            default -> throw new IllegalArgumentException("Expected general map type, got " + type);
++        };
++        final int chunkX = CoordinateUtils.getChunkX(key);
++        final int chunkZ = CoordinateUtils.getChunkZ(key);
++        ReferenceList<ServerPlayer> found = null;
++        for (final ServerPlayer player : this.players.keySet()) {
++            if (withinDistance(player.chunkPosition(), chunkX, chunkZ, distance)) {
++                if (found == null) {
++                    found = new ReferenceList<>(TrackedChunk.EMPTY_PLAYERS_ARRAY);
++                }
++                found.add(player);
++            }
++        }
++        return found;
++    }
++
++    private static boolean withinDistance(final ChunkPos player, final int chunkX, final int chunkZ, final int distance) {
++        return Math.max(Math.abs(player.x() - chunkX), Math.abs(player.z() - chunkZ)) <= distance;
++    }
++
++    private boolean hasGeneralPlayers(final int chunkX, final int chunkZ) {
++        for (final ServerPlayer player : this.players.keySet()) {
++            if (withinDistance(player.chunkPosition(), chunkX, chunkZ, GENERAL_AREA_VIEW_DISTANCE)) {
++                return true;
++            }
++        }
++        return false;
+     }
+ 
+     public static final class TrackedChunk {
+@@ -174,7 +230,8 @@ public final class NearbyPlayers {
+         }
+ 
+         public boolean isEmpty() {
+-            return this.nonEmptyLists == 0;
++            return this.nonEmptyLists == 0 && (!this.nearbyPlayers.onDemandGeneralMaps
++                || !this.nearbyPlayers.hasGeneralPlayers(CoordinateUtils.getChunkX(this.chunkKey), CoordinateUtils.getChunkZ(this.chunkKey)));
+         }
+ 
+         public long getUpdateCount() {
+@@ -273,6 +330,9 @@ public final class NearbyPlayers {
+         // Leaf end - Multithreaded tracker
+ 
+         public ReferenceList<ServerPlayer> getPlayers(final NearbyMapType type) {
++            if (type.ordinal() < this.nearbyPlayers.firstEagerMap) {
++                return this.nearbyPlayers.findGeneralPlayers(this.chunkKey, type);
++            }
+             return this.players[type.ordinal()];
+         }
+ 
+@@ -375,7 +435,7 @@ public final class NearbyPlayers {
+             chunk.removePlayer(parameter, type);
+             type.removeFrom(parameter, NearbyPlayers.this.world, chunkX, chunkZ);
+ 
+-            if (chunk.isEmpty()) {
++            if (chunk.nonEmptyLists == 0) {
+                 NearbyPlayers.this.byChunk.remove(chunkKey);
+                 final ChunkData chunkData = ((ChunkSystemLevel)NearbyPlayers.this.world).moonrise$releaseChunkData(chunkKey);
+                 if (chunkData != null) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 75b0159feba2f782c3e987e25976eab3296bfd16..832c05ff23b2c78bc6aa687725b0c2f703c65c33 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -738,7 +738,7 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private void invalidateTrackingChunkDelivery(final int chunkX, final int chunkZ) {
+             if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled) {
+-                final var chunk = ((ChunkSystemServerLevel)this.world).moonrise$getNearbyPlayers().getChunk(chunkX, chunkZ);
++                final var chunk = ((ChunkSystemServerLevel)this.world).moonrise$getNearbyPlayers().leaf$getIndexedChunk(chunkX, chunkZ);
+                 if (chunk != null) {
+                     chunk.invalidateTrackingChunkDelivery();
+                 }
+diff --git a/net/minecraft/world/level/EntityGetter.java b/net/minecraft/world/level/EntityGetter.java
+index d5e912020b5c409c9ed59a6737c54403adaccb00..b2e1c509000e4871d5ce78b001005be92c5e5510 100644
+--- a/net/minecraft/world/level/EntityGetter.java
++++ b/net/minecraft/world/level/EntityGetter.java
+@@ -123,7 +123,7 @@ public interface EntityGetter extends ca.spottedleaf.moonrise.patches.chunk_syst
+         mutablePos.set(x, y, z);
+ 
+         final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> players = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel) this).moonrise$getNearbyPlayers().getPlayers(
+-            mutablePos, ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.GENERAL // NearbyPlayers.GENERAL_AREA_VIEW_DISTANCE: 33
++            mutablePos, ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE // Eight chunks cover the 33-block query.
+         );
+ 
+         if (players == null) return false;
