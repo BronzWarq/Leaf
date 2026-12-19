@@ -23,6 +23,11 @@ public final class HighScaleMetricsRegistry {
     private static final LongAdder chunkQueueLimitedWorldTicks = new LongAdder();
     private static final LongAdder chunkQueueDeferredPlayerTicks = new LongAdder();
     private static final AtomicInteger chunkQueueDeferredPlayersPeak = new AtomicInteger();
+    private static final LongAdder chunkAdmissionBlocked = new LongAdder();
+    private static final AtomicInteger chunkAdmissionLoadPeak = new AtomicInteger();
+    private static final AtomicInteger chunkAdmissionGenerationPeak = new AtomicInteger();
+    private static final LongAdder lightBatches = new LongAdder();
+    private static final LongAdder lightNotifications = new LongAdder();
     private static final LongAdder playerSavesSubmitted = new LongAdder();
     private static final AtomicInteger playerSaveQueuePeak = new AtomicInteger();
     private static final LongAdder trackerTicks = new LongAdder();
@@ -91,6 +96,21 @@ public final class HighScaleMetricsRegistry {
             chunkQueueLimitedWorldTicks.increment();
             chunkQueueDeferredPlayerTicks.add(players);
             updatePeak(chunkQueueDeferredPlayersPeak, players);
+        }
+    }
+
+    public static void recordChunkAdmission(final int loadPeak, final int generationPeak, final int blocked) {
+        if (HighScaleMetrics.enabled) {
+            chunkAdmissionBlocked.add(blocked);
+            updatePeak(chunkAdmissionLoadPeak, loadPeak);
+            updatePeak(chunkAdmissionGenerationPeak, generationPeak);
+        }
+    }
+
+    public static void recordLightBatch(final int notifications) {
+        if (HighScaleMetrics.enabled) {
+            lightBatches.increment();
+            lightNotifications.add(notifications);
         }
     }
 
@@ -198,6 +218,11 @@ public final class HighScaleMetricsRegistry {
             chunkQueueLimitedWorldTicks.sum(),
             chunkQueueDeferredPlayerTicks.sum(),
             chunkQueueDeferredPlayersPeak.get(),
+            chunkAdmissionBlocked.sum(),
+            chunkAdmissionLoadPeak.get(),
+            chunkAdmissionGenerationPeak.get(),
+            lightBatches.sum(),
+            lightNotifications.sum(),
             playerSavesSubmitted.sum(),
             playerSaveQueuePeak.get(),
             trackerTicks.sum(),
@@ -237,6 +262,11 @@ public final class HighScaleMetricsRegistry {
         chunkQueueLimitedWorldTicks.reset();
         chunkQueueDeferredPlayerTicks.reset();
         chunkQueueDeferredPlayersPeak.set(0);
+        chunkAdmissionBlocked.reset();
+        chunkAdmissionLoadPeak.set(0);
+        chunkAdmissionGenerationPeak.set(0);
+        lightBatches.reset();
+        lightNotifications.reset();
         playerSavesSubmitted.reset();
         playerSaveQueuePeak.set(0);
         trackerTicks.reset();
@@ -279,6 +309,11 @@ public final class HighScaleMetricsRegistry {
         long chunkQueueLimitedWorldTicks,
         long chunkQueueDeferredPlayerTicks,
         int chunkQueueDeferredPlayersPeak,
+        long chunkAdmissionBlocked,
+        int chunkAdmissionLoadPeak,
+        int chunkAdmissionGenerationPeak,
+        long lightBatches,
+        long lightNotifications,
         long playerSavesSubmitted,
         int playerSaveQueuePeak,
         long trackerTicks,

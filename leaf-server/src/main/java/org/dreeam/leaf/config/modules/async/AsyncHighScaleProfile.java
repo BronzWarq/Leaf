@@ -29,6 +29,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static boolean reuseRandomTickBlockPos = false;
     public static boolean onlyPlayerPushable = false;
     public static volatile long chunkQueueBudgetNanos;
+    public static int maxInFlightChunksPerWorld;
 
     @Override
     public void onLoaded() {
@@ -105,6 +106,11 @@ public final class AsyncHighScaleProfile extends ConfigModule {
                 "Per-world time budget for advancing player chunk queues each tick. 0 disables it. The current player finishes before the remaining queues are deferred, so the budget can be exceeded.",
                 "每个世界每 tick 推进玩家区块队列的时间预算，0 表示关闭。当前玩家的队列处理结束后才会推迟其余队列，因此实际耗时可能超过预算。"));
         chunkQueueBudgetNanos = enabled ? Math.max(0, chunkQueueBudgetMillis) * 1_000_000L : 0L;
+        final int maxInFlightChunks = globalConfig.getInt(basePath() + ".max-in-flight-chunks-per-world", 0,
+            globalConfig.pickStringRegionBased(
+                "Maximum unique chunks requested by players in each of the load and generation phases, per world. 0 disables the shared limit. Requires a restart.",
+                "每个世界中玩家请求的区块加载和生成阶段各自允许的唯一在途区块数。0 表示关闭共享限制，修改后需要重启。"));
+        maxInFlightChunksPerWorld = enabled ? Math.max(0, maxInFlightChunks) : 0;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,

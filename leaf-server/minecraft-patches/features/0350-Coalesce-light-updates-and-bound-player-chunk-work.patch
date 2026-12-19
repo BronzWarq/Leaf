@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 14:13:26 +0000
+Subject: [PATCH] Coalesce light updates and bound player chunk work
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 95c4e1e1ea072a731e7d4d590d1afe4ed51a8108..8b512c8852effe4079d55498e43cbdff439c634b 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -183,6 +183,8 @@ public final class RegionizedPlayerChunkLoader {
+ 
+     public RegionizedPlayerChunkLoader(final ServerLevel world) {
+         this.world = world;
++        final int limit = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.maxInFlightChunksPerWorld;
++        this.worldRequests = limit > 0 ? new WorldChunkRequests(limit) : null; // Leaf - Bound in-flight chunk requests per world
+     }
+ 
+     public void addPlayer(final ServerPlayer player) {
+@@ -306,6 +308,55 @@ public final class RegionizedPlayerChunkLoader {
+ 
+     private static final ServerPlayer[] EMPTY_PLAYERS = new ServerPlayer[0]; // Leaf - Budget player chunk queues
+     private int nextQueuePlayer; // Leaf - Budget player chunk queues
++    // Leaf start - Bound in-flight chunk requests per world
++    private final WorldChunkRequests worldRequests;
++
++    private static final class WorldChunkRequests {
++        private final int limit;
++        private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap loading = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++        private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap generating = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++        private int loadPeak;
++        private int generationPeak;
++        private int blocked;
++
++        private WorldChunkRequests(final int limit) {
++            this.limit = limit;
++        }
++
++        private boolean begin(final long chunk, final boolean generation) {
++            final var requests = generation ? this.generating : this.loading;
++            final int existing = requests.get(chunk);
++            if (existing == 0 && requests.size() >= this.limit) {
++                ++this.blocked;
++                return false;
++            }
++            requests.put(chunk, existing + 1);
++            if (generation) {
++                this.generationPeak = Math.max(this.generationPeak, requests.size());
++            } else {
++                this.loadPeak = Math.max(this.loadPeak, requests.size());
++            }
++            return true;
++        }
++
++        private void end(final long chunk, final boolean generation) {
++            final var requests = generation ? this.generating : this.loading;
++            final int existing = requests.get(chunk);
++            if (existing <= 1) {
++                requests.remove(chunk);
++            } else {
++                requests.put(chunk, existing - 1);
++            }
++        }
++
++        private void finishTick() {
++            org.dreeam.leaf.util.HighScaleMetricsRegistry.recordChunkAdmission(this.loadPeak, this.generationPeak, this.blocked);
++            this.loadPeak = this.loading.size();
++            this.generationPeak = this.generating.size();
++            this.blocked = 0;
++        }
++    }
++    // Leaf end - Bound in-flight chunk requests per world
+ 
+     public void tick() {
+         TickThread.ensureTickThread("Cannot tick player chunk loader async");
+@@ -314,9 +365,10 @@ public final class RegionizedPlayerChunkLoader {
+         final ServerPlayer[] players = this.world.players().toArray(EMPTY_PLAYERS);
+         final long budgetNanos = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.chunkQueueBudgetNanos;
+         int nextIndex = 0;
+-        int index = budgetNanos > 0L && this.nextQueuePlayer < players.length ? this.nextQueuePlayer : 0;
++        int index = (budgetNanos > 0L || this.worldRequests != null) && this.nextQueuePlayer < players.length ? this.nextQueuePlayer : 0;
+         boolean processedQueuedWork = false;
+         int deferredPlayers = 0;
++        int firstAdmissionDeferral = -1;
+         for (int remaining = players.length; remaining > 0; --remaining) {
+             final int playerIndex = index;
+             final ServerPlayer player = players[playerIndex];
+@@ -339,9 +391,16 @@ public final class RegionizedPlayerChunkLoader {
+                 }
+                 processedQueuedWork = true;
+             }
++            final int blockedBefore = this.worldRequests == null ? 0 : this.worldRequests.blocked;
+             loader.updateQueues(currTime);
++            if (firstAdmissionDeferral == -1 && this.worldRequests != null && this.worldRequests.blocked != blockedBefore) {
++                firstAdmissionDeferral = playerIndex;
++            }
++        }
++        this.nextQueuePlayer = firstAdmissionDeferral == -1 ? nextIndex : firstAdmissionDeferral;
++        if (this.worldRequests != null) {
++            this.worldRequests.finishTick();
+         }
+-        this.nextQueuePlayer = nextIndex;
+         if (deferredPlayers > 0) {
+             org.dreeam.leaf.util.HighScaleMetricsRegistry.recordChunkQueueDeferral(deferredPlayers);
+         }
+@@ -358,6 +417,7 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private final ServerPlayer player;
+         private final ServerLevel world;
++        private final WorldChunkRequests worldRequests; // Leaf - Bound in-flight chunk requests per world
+ 
+         private int lastChunkX = Integer.MIN_VALUE;
+         private int lastChunkZ = Integer.MIN_VALUE;
+@@ -448,6 +508,7 @@ public final class RegionizedPlayerChunkLoader {
+         public PlayerChunkLoaderData(final ServerLevel world, final ServerPlayer player) {
+             this.world = world;
+             this.player = player;
++            this.worldRequests = ((ChunkSystemServerLevel)world).moonrise$getPlayerChunkLoader().worldRequests;
+         }
+ 
+         private void flushDelayedTicketOps() {
+@@ -529,6 +590,9 @@ public final class RegionizedPlayerChunkLoader {
+             protected void removeCallback(final PlayerChunkLoaderData parameter, final int chunkX, final int chunkZ) {
+                 final long chunk = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+                 final byte ticketStage = parameter.chunkTicketStage.remove(chunk);
++                if (parameter.worldRequests != null && (ticketStage == CHUNK_TICKET_STAGE_LOADING || ticketStage == CHUNK_TICKET_STAGE_GENERATING)) {
++                    parameter.worldRequests.end(chunk, ticketStage == CHUNK_TICKET_STAGE_GENERATING);
++                }
+                 final int level = TICKET_STAGE_TO_LEVEL[ticketStage];
+                 if (level > ChunkHolderManager.MAX_TICKET_LEVEL) {
+                     return;
+@@ -739,6 +803,9 @@ public final class RegionizedPlayerChunkLoader {
+                 if (prev != CHUNK_TICKET_STAGE_LOADING) {
+                     throw new IllegalStateException("Previous state should be " + CHUNK_TICKET_STAGE_LOADING + ", not " + prev);
+                 }
++                if (this.worldRequests != null) {
++                    this.worldRequests.end(pendingLoadChunk, false);
++                }
+ 
+                 if (this.canGenerateChunks || this.isLoadedChunkGeneratable(pending)) {
+                     this.genQueue.enqueue(pendingLoadChunk);
+@@ -751,7 +818,11 @@ public final class RegionizedPlayerChunkLoader {
+             if (maxLoadsThisTick > 0) {
+                 final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
+                 for (int i = 0; i < maxLoadsThisTick; ++i) {
+-                    final long chunk = this.loadQueue.dequeueLong();
++                    final long chunk = this.loadQueue.firstLong();
++                    if (this.worldRequests != null && !this.worldRequests.begin(chunk, false)) {
++                        break;
++                    }
++                    this.loadQueue.dequeueLong();
+                     final byte prev = this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_LOADING);
+                     if (prev != CHUNK_TICKET_STAGE_NONE) {
+                         throw new IllegalStateException("Previous state should be " + CHUNK_TICKET_STAGE_NONE + ", not " + prev);
+@@ -764,31 +835,11 @@ public final class RegionizedPlayerChunkLoader {
+                     chunks.add(chunk);
+                     this.loadingQueue.enqueue(chunk);
+                 }
++                this.chunkLoadTicketLimiter.returnUnused(maxLoadsThisTick - chunks.size());
+ 
+-                // here we need to flush tickets, as scheduleChunkLoad requires tickets to be propagated with addTicket = false
+-                this.flushDelayedTicketOps();
+-                // we only need to call scheduleChunkLoad because the loaded ticket level is not enough to start the chunk
+-                // load - only generate ticket levels start anything, but they start generation...
+-                // propagate levels
+-                // Note: this CAN call plugin logic, so it is VITAL that our bookkeeping logic is completely done by the time this is invoked
+-                ((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager.processTicketUpdates();
+-
+-                if (this.removed) {
+-                    // process ticket updates may invoke plugin logic, which may remove this player
++                if (!chunks.isEmpty() && !this.schedulePlayerLoads(chunks)) {
+                     return;
+                 }
+-
+-                for (int i = 0; i < maxLoadsThisTick; ++i) {
+-                    final long queuedLoadChunk = chunks.getLong(i);
+-                    final int queuedChunkX = CoordinateUtils.getChunkX(queuedLoadChunk);
+-                    final int queuedChunkZ = CoordinateUtils.getChunkZ(queuedLoadChunk);
+-                    ((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().scheduleChunkLoad(
+-                        queuedChunkX, queuedChunkZ, ChunkStatus.EMPTY, false, Priority.NORMAL, null
+-                    );
+-                    if (this.removed) {
+-                        return;
+-                    }
+-                }
+             }
+ 
+             // try to progress chunk generations
+@@ -809,6 +860,9 @@ public final class RegionizedPlayerChunkLoader {
+                 if (prev != CHUNK_TICKET_STAGE_GENERATING) {
+                     throw new IllegalStateException("Previous state should be " + CHUNK_TICKET_STAGE_GENERATING + ", not " + prev);
+                 }
++                if (this.worldRequests != null) {
++                    this.worldRequests.end(pendingGenChunk, true);
++                }
+ 
+                 // try to move to send queue
+                 if (this.wantChunkSent(pendingChunkX, pendingChunkZ)) {
+@@ -829,11 +883,17 @@ public final class RegionizedPlayerChunkLoader {
+                 final int chunkX = CoordinateUtils.getChunkX(chunkKey);
+                 final int chunkZ = CoordinateUtils.getChunkZ(chunkKey);
+                 final ChunkAccess chunk = ((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ);
+-                if (chunk.getPersistedStatus() != ChunkStatus.FULL) {
++                final boolean generate = chunk.getPersistedStatus() != ChunkStatus.FULL;
++                if (generate) {
+                     // only rate limit actual generations
+                     if ((ratedGensThisTick + 1L) > maxGensThisTick) {
+                         break;
+                     }
++                }
++                if (this.worldRequests != null && !this.worldRequests.begin(chunkKey, true)) {
++                    break;
++                }
++                if (generate) {
+                     ++ratedGensThisTick;
+                 }
+ 
+@@ -917,6 +977,26 @@ public final class RegionizedPlayerChunkLoader {
+             this.flushDelayedTicketOps();
+         }
+ 
++        private boolean schedulePlayerLoads(final LongArrayList chunks) {
++            // scheduleChunkLoad uses addTicket=false. Finish bookkeeping before propagating
++            // tickets, since propagation can invoke plugins and remove this player.
++            this.flushDelayedTicketOps();
++            final ChunkTaskScheduler scheduler = ((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler();
++            scheduler.chunkHolderManager.processTicketUpdates();
++            if (this.removed) {
++                return false;
++            }
++            // The loaded ticket alone does not start the load. The generation ticket does.
++            for (int i = 0; i < chunks.size(); ++i) {
++                final long chunk = chunks.getLong(i);
++                scheduler.scheduleChunkLoad(CoordinateUtils.getChunkX(chunk), CoordinateUtils.getChunkZ(chunk), ChunkStatus.EMPTY, false, Priority.NORMAL, null);
++                if (this.removed) {
++                    return false;
++                }
++            }
++            return true;
++        }
++
+         void add() {
+             TickThread.ensureTickThread(this.player, "Cannot add player asynchronously");
+             if (this.removed) {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index ef62eedeae6d03ec37fc953c4d82cf4a4ff52422..bd8e38031033b53ec43805fdb41b057a0dbfaaf0 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -72,6 +72,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     private final @Nullable ChunkAccess[] lastChunk = new ChunkAccess[4];
+     private final ObjectArrayList<LevelChunk> spawningChunks = new ObjectArrayList<>(); // Leaf - optimize mob spawning
+     private final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceOpenHashSet<>();
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<PendingLightUpdates> pendingLightUpdates = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(); // Leaf - coalesce light notifications
+     @VisibleForDebug
+     private NaturalSpawner.@Nullable SpawnState lastSpawnState;
+     private volatile NaturalSpawner.@Nullable SpawnState asyncSpawnState; // Leaf - Pufferfish - async mob spawning
+@@ -792,13 +793,71 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+     @Override
+     public void onLightUpdate(final LightLayer layer, final SectionPos pos) {
+-        this.mainThreadProcessor.execute(() -> {
+-            ChunkHolder chunk = this.getVisibleChunkIfPresent(pos.chunk().pack());
+-            if (chunk != null && chunk.sectionLightChanged(layer, pos.y())) {
+-                this.chunkHoldersToBroadcast.add(chunk);
++        // Leaf start - Coalesce light notifications per chunk before scheduling the world task
++        final long chunkKey = ChunkPos.pack(pos.x(), pos.z());
++        final int minSection = this.lightEngine.getMinLightSection();
++        final int section = pos.y() - minSection;
++        if (section < 0 || pos.y() > this.lightEngine.getMaxLightSection()) {
++            // sectionLightChanged also marks the chunk unsaved, even outside the broadcast range.
++            this.mainThreadProcessor.execute(() -> this.applyLightUpdate(chunkKey, layer, pos.y()));
++            return;
++        }
++        synchronized (this.pendingLightUpdates) {
++            final PendingLightUpdates pending = this.pendingLightUpdates.get(chunkKey);
++            if (pending != null) {
++                pending.add(layer, section);
++                return;
+             }
+-        });
++            final PendingLightUpdates batch = new PendingLightUpdates();
++            batch.add(layer, section);
++            this.pendingLightUpdates.put(chunkKey, batch);
++        }
++        this.mainThreadProcessor.execute(() -> this.drainLightUpdates(chunkKey, minSection));
++        // Leaf end - Coalesce light notifications per chunk before scheduling the world task
++    }
++
++    // Leaf start - Coalesce light notifications
++    private void applyLightUpdate(final long chunkKey, final LightLayer layer, final int sectionY) {
++        final ChunkHolder chunk = this.getVisibleChunkIfPresent(chunkKey);
++        if (chunk != null && chunk.sectionLightChanged(layer, sectionY)) {
++            this.chunkHoldersToBroadcast.add(chunk);
++        }
++    }
++
++    private void drainLightUpdates(final long chunkKey, final int minSection) {
++        final PendingLightUpdates batch;
++        synchronized (this.pendingLightUpdates) {
++            batch = this.pendingLightUpdates.remove(chunkKey);
++        }
++        org.dreeam.leaf.util.HighScaleMetricsRegistry.recordLightBatch(batch.notifications);
++        // Look up the current holder on the world thread, as individual notifications did.
++        final ChunkHolder chunk = this.getVisibleChunkIfPresent(chunkKey);
++        if (chunk == null) {
++            return;
++        }
++        boolean changed = false;
++        for (int section = batch.sky.nextSetBit(0); section >= 0; section = batch.sky.nextSetBit(section + 1)) {
++            changed |= chunk.sectionLightChanged(LightLayer.SKY, minSection + section);
++        }
++        for (int section = batch.block.nextSetBit(0); section >= 0; section = batch.block.nextSetBit(section + 1)) {
++            changed |= chunk.sectionLightChanged(LightLayer.BLOCK, minSection + section);
++        }
++        if (changed) {
++            this.chunkHoldersToBroadcast.add(chunk);
++        }
++    }
++
++    private static final class PendingLightUpdates {
++        private final java.util.BitSet sky = new java.util.BitSet();
++        private final java.util.BitSet block = new java.util.BitSet();
++        private int notifications;
++
++        private void add(final LightLayer layer, final int section) {
++            (layer == LightLayer.SKY ? this.sky : this.block).set(section);
++            ++this.notifications;
++        }
+     }
++    // Leaf end - Coalesce light notifications
+ 
+     public boolean hasActiveTickets() {
+         return this.ticketStorage.shouldKeepDimensionActive();
+diff --git a/net/minecraft/server/level/WorldGenRegion.java b/net/minecraft/server/level/WorldGenRegion.java
+index 2f01aa468f19a487e0c10db16000b7e71cbb74ad..58903b55813f7befb5d2b767361b1dda6fa12863 100644
+--- a/net/minecraft/server/level/WorldGenRegion.java
++++ b/net/minecraft/server/level/WorldGenRegion.java
+@@ -248,6 +248,14 @@ public class WorldGenRegion implements WorldGenLevel {
+         return this.getChunk(chunkX, chunkZ).getBlockState(pos);
+     }
+ 
++    // Leaf - Read shifted worldgen positions without creating a BlockPos.
++    public final BlockState leaf$getBlockState(final int x, final int y, final int z) {
++        final int chunkX = SectionPos.blockToSectionCoord(x);
++        final int chunkZ = SectionPos.blockToSectionCoord(z);
++        this.warnIfReadOutsideWriteZone(chunkX, chunkZ);
++        return this.getChunk(chunkX, chunkZ).getBlockState(x, y, z);
++    }
++
+     @Override
+     public FluidState getFluidState(final BlockPos pos) {
+         int chunkX = SectionPos.blockToSectionCoord(pos.getX());
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java
+index 0699bfa9b60ca324aeb7b1e89f84ec832dd8690e..0f1a43643bd30c1d062d7392bae7fe2be2af3b8c 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/AllOfPredicate.java
+@@ -14,13 +14,7 @@ public class AllOfPredicate extends CombiningPredicate {
+ 
+     @Override
+     public boolean test(final LevelAccessor level, final BlockPos origin) {
+-        for (BlockPredicate predicate : this.predicates) {
+-            if (!predicate.test(level, origin)) {
+-                return false;
+-            }
+-        }
+-
+-        return true;
++        return this.testPredicates(level, origin, true); // Leaf - Avoid iterators for common predicate lists
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java
+index 66feb65a5e2ba2f1fed787ef6ae06df6e1cb5b13..8e54faa87e224d547f552cbe9248cd02eeb94f86 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/AnyOfPredicate.java
+@@ -14,13 +14,7 @@ public class AnyOfPredicate extends CombiningPredicate {
+ 
+     @Override
+     public boolean test(final LevelAccessor level, final BlockPos origin) {
+-        for (BlockPredicate predicate : this.predicates) {
+-            if (predicate.test(level, origin)) {
+-                return true;
+-            }
+-        }
+-
+-        return false;
++        return this.testPredicates(level, origin, false); // Leaf - Avoid iterators for common predicate lists
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/CombiningPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/CombiningPredicate.java
+index 7c78b93caabbdc6af813759727a439af12b5c869..9a6d3e67a36c389242cb1d259dcffc94658668e7 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/CombiningPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/CombiningPredicate.java
+@@ -3,7 +3,10 @@ package net.minecraft.world.level.levelgen.blockpredicates;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import java.util.List;
++import java.util.RandomAccess;
+ import java.util.function.Function;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.LevelAccessor;
+ 
+ public abstract class CombiningPredicate implements BlockPredicate {
+     protected final List<BlockPredicate> predicates;
+@@ -12,6 +15,24 @@ public abstract class CombiningPredicate implements BlockPredicate {
+         this.predicates = predicates;
+     }
+ 
++    // Leaf - Avoid allocating an iterator for the random-access lists used by worldgen codecs.
++    protected final boolean testPredicates(final LevelAccessor level, final BlockPos origin, final boolean all) {
++        if (this.predicates instanceof RandomAccess) {
++            for (int i = 0, size = this.predicates.size(); i < size; ++i) {
++                if (this.predicates.get(i).test(level, origin) != all) {
++                    return !all;
++                }
++            }
++        } else {
++            for (final BlockPredicate predicate : this.predicates) {
++                if (predicate.test(level, origin) != all) {
++                    return !all;
++                }
++            }
++        }
++        return all;
++    }
++
+     public static <T extends CombiningPredicate> MapCodec<T> codec(final Function<List<BlockPredicate>, T> constructor) {
+         return RecordCodecBuilder.mapCodec(i -> i.group(BlockPredicate.CODEC.listOf().fieldOf("predicates").forGetter(p -> p.predicates)).apply(i, constructor));
+     }
+diff --git a/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java b/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java
+index 9e02ff85171f4dc90955c2d38e5207c71c3c9466..982016641be805698fa99395fbd9cca492f8e1af 100644
+--- a/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java
++++ b/net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate.java
+@@ -21,6 +21,11 @@ public abstract class StateTestingPredicate implements BlockPredicate {
+ 
+     @Override
+     public final boolean test(final LevelAccessor level, final BlockPos origin) {
++        if (level.getClass() == net.minecraft.server.level.WorldGenRegion.class) { // Leaf - allocation-free worldgen offset lookup
++            return this.test(((net.minecraft.server.level.WorldGenRegion)level).leaf$getBlockState(
++                origin.getX() + this.offset.getX(), origin.getY() + this.offset.getY(), origin.getZ() + this.offset.getZ()
++            ));
++        }
+         return this.test(level.getBlockState(origin.offset(this.offset)));
+     }
+ 
