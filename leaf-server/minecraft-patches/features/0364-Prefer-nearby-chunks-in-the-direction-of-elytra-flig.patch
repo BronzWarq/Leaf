@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 16:42:27 +0000
+Subject: [PATCH] Prefer nearby chunks in the direction of elytra flight
+
+Apply a bounded direction preference at the player load, promotion, and send queues. Reheapify the queues on heading changes and keep in-flight ticket ownership and limits intact.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 035c26982d2a7f9bb33402fa925bb7653bdbde21..dfc3aa15d2fcaf2ec4da6137a72d7ee7ef1d6589 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -22,6 +22,7 @@ import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+ import it.unimi.dsi.fastutil.longs.LongArrayList;
+ import it.unimi.dsi.fastutil.longs.LongComparator;
+ import it.unimi.dsi.fastutil.longs.LongHeapPriorityQueue;
++import it.unimi.dsi.fastutil.longs.LongHeaps;
+ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+ import it.unimi.dsi.fastutil.longs.LongPriorityQueue;
+ import net.minecraft.network.protocol.Packet;
+@@ -34,12 +35,14 @@ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.server.level.ServerPlayer;
+ import net.minecraft.server.level.TicketType;
+ import net.minecraft.server.network.PlayerChunkSender;
++import net.minecraft.util.Mth;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.world.level.chunk.status.ChunkStatus;
+ import net.minecraft.world.level.gamerules.GameRules;
+ import net.minecraft.world.level.levelgen.BelowZeroRetrogen;
++import net.minecraft.world.phys.Vec3;
+ import java.lang.invoke.VarHandle;
+ import java.util.ArrayDeque;
+ import java.util.concurrent.TimeUnit;
+@@ -550,19 +553,68 @@ public final class RegionizedPlayerChunkLoader {
+                 (diff2X * diff2X) + (diff2Z * diff2Z)
+             );
+         };
+-        private final LongHeapPriorityQueue sendQueue = new LongHeapPriorityQueue(this.queueComparator);
++        // Leaf start - Prefer chunks on the immediate elytra route
++        private static final int[] FLIGHT_DIRECTION_X = {0, -1, -1, -1, 0, 1, 1, 1};
++        private static final int[] FLIGHT_DIRECTION_Z = {1, 1, 0, -1, -1, -1, 0, 1};
++        private int flightDirection = -1;
++        private final LongComparator flightQueueComparator = (first, second) -> {
++            if (this.flightDirection < 0) {
++                return this.queueComparator.compare(first, second);
++            }
++            final int directionX = FLIGHT_DIRECTION_X[this.flightDirection];
++            final int directionZ = FLIGHT_DIRECTION_Z[this.flightDirection];
++            return Long.compare(
++                flightQueueScore(CoordinateUtils.getChunkX(first) - this.lastChunkX, CoordinateUtils.getChunkZ(first) - this.lastChunkZ, directionX, directionZ),
++                flightQueueScore(CoordinateUtils.getChunkX(second) - this.lastChunkX, CoordinateUtils.getChunkZ(second) - this.lastChunkZ, directionX, directionZ)
++            );
++        };
++
++        private static long flightQueueScore(final int dx, final int dz, final int directionX, final int directionZ) {
++            final long distanceSquared = (long)dx * dx + (long)dz * dz;
++            final int forward = dx * directionX + dz * directionZ;
++            final int sideways = dx * directionZ - dz * directionX;
++            // Keep the center first and limit the preference to the immediate forward corridor.
++            if (distanceSquared <= 9 && forward > 0 && Math.abs(sideways) <= forward) {
++                return Math.max(1L, 2L * distanceSquared - 3L);
++            }
++            return 2L * distanceSquared;
++        }
++
++        private int flightDirection() {
++            if (!org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.elytraChunkPriority || !this.player.isFallFlying()) {
++                return -1;
++            }
++            final Vec3 movement = this.player.getKnownMovement();
++            final double sector = movement.horizontalDistanceSqr() >= 0.0001
++                ? Mth.atan2(-movement.x, movement.z) * (4.0 / Math.PI)
++                : this.player.getYRot() / 45.0;
++            return Mth.floor(sector + 0.5) & 7;
++        }
++
++        private static final class FlightChunkQueue extends LongHeapPriorityQueue {
++            private FlightChunkQueue(final LongComparator comparator) {
++                super(comparator);
++            }
++
++            private void reorder() {
++                LongHeaps.makeHeap(this.heap, this.size, this.c);
++            }
++        }
++
++        private final FlightChunkQueue sendQueue = new FlightChunkQueue(this.flightQueueComparator);
+         private long[] deferredSends; // Leaf - Let ready chunks pass unfinished neighbours
+         private long sendQueueRevision; // Leaf - Detect queue rebuilds during post-processing
+         private final LongHeapPriorityQueue tickingQueue = new LongHeapPriorityQueue(this.queueComparator);
+         private final LongPriorityQueue generatingQueue;
+-        private final LongHeapPriorityQueue genQueue = new LongHeapPriorityQueue(this.queueComparator);
++        private final FlightChunkQueue genQueue = new FlightChunkQueue(this.flightQueueComparator);
+         private long[] deferredGenerationAdmissions; // Leaf - Check the other lane behind a blocked request
+         private long waitingLoadVersion = Long.MIN_VALUE;
+         private long waitingFullVersion = Long.MIN_VALUE;
+         private int waitingFullLanes;
+         private boolean deferredAdmission;
+         private final LongPriorityQueue loadingQueue;
+-        private final LongHeapPriorityQueue loadQueue = new LongHeapPriorityQueue(this.queueComparator);
++        private final FlightChunkQueue loadQueue = new FlightChunkQueue(this.flightQueueComparator);
++        // Leaf end - Prefer chunks on the immediate elytra route
+ 
+         private volatile boolean removed;
+ 
+@@ -1257,6 +1309,7 @@ public final class RegionizedPlayerChunkLoader {
+ 
+             final int prevChunkX = this.lastChunkX;
+             final int prevChunkZ = this.lastChunkZ;
++            final int direction = this.flightDirection();
+ 
+             if (
+                 // has view distance stayed the same?
+@@ -1271,7 +1324,14 @@ public final class RegionizedPlayerChunkLoader {
+                     // can we still generate chunks?
+                     && this.canGenerateChunks == canGenerateChunks
+             ) {
+-                // nothing we care about changed, so we're not re-calculating
++                if (this.flightDirection != direction) {
++                    this.flightDirection = direction;
++                    this.loadQueue.reorder();
++                    this.genQueue.reorder();
++                    this.sendQueue.reorder();
++                    this.waitingLoadVersion = Long.MIN_VALUE;
++                    this.waitingFullVersion = Long.MIN_VALUE;
++                }
+                 return;
+             }
+ 
+@@ -1304,6 +1364,7 @@ public final class RegionizedPlayerChunkLoader {
+ 
+             this.lastChunkX = currentChunkX;
+             this.lastChunkZ = currentChunkZ;
++            this.flightDirection = direction;
+             this.lastSendDistance = sendViewDistance;
+             this.lastLoadDistance = loadViewDistance;
+             this.lastTickDistance = tickViewDistance;

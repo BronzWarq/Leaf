@@ -33,6 +33,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static boolean idleChunkAutosave;
     public static boolean clientAwareChunkSending;
     public static boolean sharedChunkPacketSnapshots;
+    public static boolean elytraChunkPriority;
 
     @Override
     public void onLoaded() {
@@ -126,6 +127,10 @@ public final class AsyncHighScaleProfile extends ConfigModule {
             globalConfig.pickStringRegionBased(
                 "Reuse unchanged section and light data when several players receive the same chunk within a tick. Worlds with Anti-Xray use normal packet construction.",
                 "当多个玩家在同一 tick 接收同一个区块时，复用未改变的区块段和光照数据。启用了反透视的世界按普通方式构建数据包。")) && enabled;
+        elytraChunkPriority = globalConfig.getBoolean(basePath() + ".elytra-chunk-priority", true,
+            globalConfig.pickStringRegionBased(
+                "Prefer nearby chunks in the player's direction of flight while gliding, within the existing chunk and rate limits.",
+                "使用鞘翅滑翔时，在现有区块和速率限制内优先处理飞行方向附近的区块。")) && enabled;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,
