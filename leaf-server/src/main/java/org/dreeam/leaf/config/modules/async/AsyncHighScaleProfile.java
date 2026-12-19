@@ -130,8 +130,8 @@ public final class AsyncHighScaleProfile extends ConfigModule {
                 "当多个玩家在同一 tick 接收同一个区块时，复用未改变的区块段和光照数据。启用了反透视的世界按普通方式构建数据包。")) && enabled;
         elytraChunkPriority = globalConfig.getBoolean(basePath() + ".elytra-chunk-priority", true,
             globalConfig.pickStringRegionBased(
-                "Prefer nearby chunks in the player's direction of flight while gliding, within the existing chunk and rate limits.",
-                "使用鞘翅滑翔时，在现有区块和速率限制内优先处理飞行方向附近的区块。")) && enabled;
+                "Prefer the next chunk on an elytra route and the neighbours required to send it, within the existing chunk and rate limits.",
+                "使用鞘翅滑翔时，在现有区块和速率限制内优先处理路线上的下一个区块及发送它所需的邻居。")) && enabled;
         final int writeLimit = globalConfig.getInt(basePath() + ".pending-chunk-write-limit", 256,
             globalConfig.pickStringRegionBased(
                 "Per-world soft limit for pending chunk writes. At the limit, background autosaves wait and overdue chunks still advance. 0 disables the limit.",
