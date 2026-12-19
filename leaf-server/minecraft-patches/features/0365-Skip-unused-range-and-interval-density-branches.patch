@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 16:43:25 +0000
+Subject: [PATCH] Skip unused range and interval density branches
+
+Adapt C2ME branch elimination to the Java compiler and avoid sampling branches unused by a volume. Preserve threshold comparisons, including NaN and boundary handling.
+
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
+index 817eb41b3ff89157bba4caf0081a553cd9e11d0a..7158d209ea14fdfe04e9e88ee6cd1b86bb038063 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
+@@ -19,6 +19,7 @@ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+ import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
+ import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
+ import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
++import net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction;
+ import org.apache.commons.lang3.mutable.MutableBoolean;
+ 
+ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds, List<DensityFunction> functions) implements DensityFunction {
+@@ -47,6 +48,14 @@ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds
+ 
+     @Override
+     public DensitySampler compileSampler(final DensityFunction.CompileContext context) {
++        if (this.input instanceof ConstantFunction(float value)) { // Leaf - Eliminate unused density branches
++            for (int i = 0; i < this.thresholds.size(); ++i) {
++                if (value < this.thresholds.getFloat(i)) {
++                    return this.functions.get(i).compileSampler(context);
++                }
++            }
++            return this.functions.getLast().compileSampler(context);
++        }
+         DensitySampler input = this.input.compileSampler(context);
+         if (this.thresholds.size() == 1) {
+             float threshold = this.thresholds.getFloat(0);
+@@ -103,15 +112,15 @@ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds
+             ScopedDensityBuffer[] buffers = new ScopedDensityBuffer[this.samplers.length];
+ 
+             try {
+-                for (int i = 0; i < this.samplers.length; i++) {
+-                    ScopedDensityBuffer buffer = context.acquireBuffer(volume);
+-                    buffers[i] = buffer;
+-                    this.samplers[i].sampleVolume(context, buffer, volume);
+-                }
+-
+                 for (int i = 0; i < outputBuffer.size(); i++) {
+-                    int samplerIndex = this.selectSamplerIndex(outputBuffer.get(i));
+-                    outputBuffer.set(i, buffers[samplerIndex].get(i));
++                    final int samplerIndex = this.selectSamplerIndex(outputBuffer.get(i));
++                    ScopedDensityBuffer buffer = buffers[samplerIndex];
++                    if (buffer == null) {
++                        buffer = context.acquireBuffer(volume);
++                        buffers[samplerIndex] = buffer;
++                        this.samplers[samplerIndex].sampleVolume(context, buffer, volume);
++                    }
++                    outputBuffer.set(i, buffer.get(i));
+                 }
+             } finally {
+                 for (ScopedDensityBuffer buffer : buffers) {
+@@ -143,6 +152,19 @@ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final int size = outputBuffer.size();
++            if (size == 0) {
++                return;
++            }
++            final boolean firstBelow = outputBuffer.get(0) < this.threshold;
++            int i = 1;
++            while (i < size && (outputBuffer.get(i) < this.threshold) == firstBelow) {
++                ++i;
++            }
++            if (i == size) {
++                (firstBelow ? this.ifBelow : this.ifAbove).sampleVolume(context, outputBuffer, volume);
++                return;
++            }
+ 
+             try (ScopedDensityBuffer ifBelowBuffer = context.acquireBuffer(volume)) {
+                 this.ifBelow.sampleVolume(context, ifBelowBuffer, volume);
+@@ -150,7 +172,7 @@ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds
+                 try (ScopedDensityBuffer ifAboveBuffer = context.acquireBuffer(volume)) {
+                     this.ifAbove.sampleVolume(context, ifAboveBuffer, volume);
+ 
+-                    for (int i = 0; i < outputBuffer.size(); i++) {
++                    for (i = 0; i < size; ++i) {
+                         float input = outputBuffer.get(i);
+                         outputBuffer.set(i, input < this.threshold ? ifBelowBuffer.get(i) : ifAboveBuffer.get(i));
+                     }
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+index ea54379dbdfce512a84578a4ae290804fafee72e..981fdf033cc1d40b73faa95861efad6b2dfa99fc 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+@@ -28,6 +28,9 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+ 
+     @Override
+     public DensitySampler compileSampler(final DensityFunction.CompileContext context) {
++        if (this.input instanceof ConstantFunction(float value)) { // Leaf - Eliminate unused density branches
++            return (value >= this.minInclusive && value < this.maxExclusive ? this.whenInRange : this.whenOutOfRange).compileSampler(context);
++        }
+         DensitySampler input = this.input.compileSampler(context);
+         return this.whenInRange instanceof ConstantFunction(float whenInRangeValue)
+                 && this.whenOutOfRange instanceof ConstantFunction(float whenOutOfRangeValue)
+@@ -87,28 +90,39 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+         implements DensitySampler {
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+-            this.whenInRange.sampleVolume(context, outputBuffer, volume);
+-
+-            try (ScopedDensityBuffer inputBuffer = context.acquireBuffer(volume)) {
+-                this.input.sampleVolume(context, inputBuffer, volume);
+-
+-                try (ScopedDensityBuffer whenOutOfRangeBuffer = context.acquireBuffer(volume)) {
+-                    this.whenOutOfRange.sampleVolume(context, whenOutOfRangeBuffer, volume);
++            this.input.sampleVolume(context, outputBuffer, volume);
++            final int size = outputBuffer.size();
++            if (size == 0) {
++                return;
++            }
++            final boolean firstInRange = this.selectsInRange(outputBuffer.get(0));
++            int i = 1;
++            while (i < size && this.selectsInRange(outputBuffer.get(i)) == firstInRange) {
++                ++i;
++            }
++            if (i == size) {
++                (firstInRange ? this.whenInRange : this.whenOutOfRange).sampleVolume(context, outputBuffer, volume);
++                return;
++            }
+ 
+-                    for (int i = 0; i < outputBuffer.size(); i++) {
+-                        float input = inputBuffer.get(i);
+-                        if (!(input >= this.minInclusive) || !(input < this.maxExclusive)) {
+-                            outputBuffer.set(i, whenOutOfRangeBuffer.get(i));
+-                        }
+-                    }
++            try (ScopedDensityBuffer inRange = context.acquireBuffer(volume);
++                 ScopedDensityBuffer outOfRange = context.acquireBuffer(volume)) {
++                this.whenInRange.sampleVolume(context, inRange, volume);
++                this.whenOutOfRange.sampleVolume(context, outOfRange, volume);
++                for (i = 0; i < size; ++i) {
++                    outputBuffer.set(i, (this.selectsInRange(outputBuffer.get(i)) ? inRange : outOfRange).get(i));
+                 }
+             }
+         }
+ 
++        private boolean selectsInRange(final float value) {
++            return value >= this.minInclusive && value < this.maxExclusive;
++        }
++
+         @Override
+         public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
+             float inputValue = this.input.sampleValue(context, blockX, blockY, blockZ);
+-            return inputValue >= this.minInclusive && inputValue < this.maxExclusive
++            return this.selectsInRange(inputValue)
+                 ? this.whenInRange.sampleValue(context, blockX, blockY, blockZ)
+                 : this.whenOutOfRange.sampleValue(context, blockX, blockY, blockZ);
+         }
