@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 16:01:46 +0000
+Subject: [PATCH] Group dense scheduled tick queues by time and priority
+
+Inspired by Lithium ordered tick queues. Keep the sparse heap, deduplication and serialized delays. Dense queues use FIFO within each time and priority group, with an order-aware queue for copied or unpacked ticks that arrive out of sequence.
+
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index 88eb48034d8022600dc08b4dcf6162bbdd8c6d33..08e16ad8079b60759a5f0300bf1c1ab1aeba5541 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -1,6 +1,7 @@
+ package net.minecraft.world.ticks;
+ 
+ import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
++import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Comparator;
+ import java.util.Iterator;
+@@ -8,6 +9,7 @@ import java.util.List;
+ import java.util.PriorityQueue;
+ import java.util.Queue;
+ import java.util.Set;
++import java.util.TreeMap;
+ import java.util.function.BiConsumer;
+ import java.util.function.Predicate;
+ import java.util.stream.Stream;
+@@ -16,7 +18,17 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T>, ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks { // Paper - rewrite chunk system
+     private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
++    // Leaf start - Group dense scheduled tick queues by time and priority
++    private static final int GROUPING_THRESHOLD = 32;
++    private static final Comparator<ScheduledTick<?>> BUCKET_ORDERING = (first, second) -> {
++        final int timeOrder = Long.compare(first.triggerTick(), second.triggerTick());
++        return timeOrder != 0 ? timeOrder : first.priority().compareTo(second.priority());
++    };
+     private final Queue<ScheduledTick<T>> tickQueue = new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
++    private @Nullable TreeMap<ScheduledTick<T>, TickBucket<T>> groupedTicks;
++    private @Nullable TickBucket<T> nextTickBucket;
++    private int scheduledTickCount;
++    // Leaf end - Group dense scheduled tick queues by time and priority
+     private @Nullable List<SavedTick<T>> pendingTicks;
+     private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
+     private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+@@ -36,7 +48,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     @Override
+     public final boolean moonrise$isDirty(final long tick) {
+-        return this.dirty || (!this.tickQueue.isEmpty() && tick != this.lastSaved);
++        return this.dirty || (this.scheduledTickCount != 0 && tick != this.lastSaved);
+     }
+ 
+     @Override
+@@ -61,13 +73,24 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     }
+ 
+     public @Nullable ScheduledTick<T> peek() {
+-        return this.tickQueue.peek();
++        return this.nextTickBucket == null ? this.tickQueue.peek() : this.nextTickBucket.peek();
+     }
+ 
+     public @Nullable ScheduledTick<T> poll() {
+-        ScheduledTick<T> result = this.tickQueue.poll();
++        final ScheduledTick<T> result;
++        if (this.nextTickBucket == null) {
++            result = this.tickQueue.poll();
++        } else {
++            final TickBucket<T> bucket = this.nextTickBucket;
++            result = bucket.poll();
++            if (bucket.peek() == null) {
++                final TreeMap<ScheduledTick<T>, TickBucket<T>> groups = this.groupedTicks;
++                groups.pollFirstEntry();
++                this.refreshNextTickBucket(groups);
++            }
++        }
+         if (result != null) {
+-            this.ticksPerPosition.remove(result); this.dirty = true; // Paper - rewrite chunk system
++            this.removeScheduledTick(result);
+         }
+ 
+         return result;
+@@ -81,47 +104,125 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     }
+ 
+     private void scheduleUnchecked(final ScheduledTick<T> tick) {
+-        this.tickQueue.add(tick);
++        // Leaf start - Group dense scheduled tick queues by time and priority
++        TreeMap<ScheduledTick<T>, TickBucket<T>> groups = this.groupedTicks;
++        if (groups == null && this.scheduledTickCount == GROUPING_THRESHOLD) {
++            groups = new TreeMap<>(BUCKET_ORDERING);
++            this.groupedTicks = groups;
++            ScheduledTick<T> queued;
++            while ((queued = this.tickQueue.poll()) != null) {
++                this.addToBucket(groups, queued);
++            }
++        }
++        if (groups == null) {
++            this.tickQueue.add(tick);
++        } else {
++            this.addToBucket(groups, tick);
++        }
++        ++this.scheduledTickCount;
++        // Leaf end - Group dense scheduled tick queues by time and priority
+         if (this.onTickAdded != null) {
+             this.onTickAdded.accept(this, tick);
+         }
+     }
+ 
++    private void addToBucket(final TreeMap<ScheduledTick<T>, TickBucket<T>> groups, final ScheduledTick<T> tick) {
++        TickBucket<T> bucket = groups.get(tick);
++        if (bucket == null) {
++            bucket = new TickBucket<>(tick);
++            groups.put(tick, bucket);
++            if (this.nextTickBucket == null || BUCKET_ORDERING.compare(tick, this.nextTickBucket.peek()) < 0) {
++                this.nextTickBucket = bucket;
++            }
++        } else {
++            bucket.add(tick);
++        }
++    }
++
++    private void refreshNextTickBucket(final TreeMap<ScheduledTick<T>, TickBucket<T>> groups) {
++        this.nextTickBucket = groups.isEmpty() ? null : groups.get(groups.firstKey());
++        if (this.nextTickBucket == null) {
++            this.groupedTicks = null;
++        }
++    }
++
+     @Override
+     public boolean hasScheduledTick(final BlockPos pos, final T type) {
+         return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
+     }
+ 
+     public void removeIf(final Predicate<ScheduledTick<T>> test) {
+-        Iterator<ScheduledTick<T>> iterator = this.tickQueue.iterator();
++        final TreeMap<ScheduledTick<T>, TickBucket<T>> groups = this.groupedTicks;
++        if (groups == null) {
++            this.removeMatchingTicks(this.tickQueue.iterator(), test);
++            return;
++        }
+ 
++        try {
++            final Iterator<TickBucket<T>> buckets = groups.values().iterator();
++            while (buckets.hasNext()) {
++                final TickBucket<T> bucket = buckets.next();
++                final ScheduledTick<T> single = bucket.singleTick;
++                if (single != null && test.test(single)) {
++                    this.removeScheduledTick(single);
++                    buckets.remove();
++                } else if (bucket.ticks != null) {
++                    this.removeMatchingTicks(bucket.ticks.iterator(), test);
++                    if (bucket.ticks.isEmpty()) {
++                        buckets.remove();
++                    }
++                }
++            }
++        } finally {
++            this.refreshNextTickBucket(groups);
++        }
++    }
++
++    private void removeMatchingTicks(final Iterator<ScheduledTick<T>> iterator, final Predicate<ScheduledTick<T>> test) {
+         while (iterator.hasNext()) {
+-            ScheduledTick<T> tick = iterator.next();
++            final ScheduledTick<T> tick = iterator.next();
+             if (test.test(tick)) {
+-                iterator.remove(); this.dirty = true; // Paper - rewrite chunk system
+-                this.ticksPerPosition.remove(tick);
++                iterator.remove();
++                this.removeScheduledTick(tick);
+             }
+         }
+     }
+ 
++    private void removeScheduledTick(final ScheduledTick<T> tick) {
++        --this.scheduledTickCount;
++        this.dirty = true; // Paper - rewrite chunk system
++        this.ticksPerPosition.remove(tick);
++    }
++
+     public Stream<ScheduledTick<T>> getAll() {
+-        return this.tickQueue.stream();
++        return this.groupedTicks == null ? this.tickQueue.stream() : this.groupedTicks.values().stream().flatMap(TickBucket::stream);
+     }
+ 
+     @Override
+     public int count() {
+-        return this.tickQueue.size() + (this.pendingTicks != null ? this.pendingTicks.size() : 0);
++        return this.scheduledTickCount + (this.pendingTicks != null ? this.pendingTicks.size() : 0);
+     }
+ 
+     @Override
+     public List<SavedTick<T>> pack(final long currentTick) {
+         this.lastSaved = currentTick; // Paper - rewrite chunk system
+-        List<SavedTick<T>> ticks = new ArrayList<>(this.tickQueue.size());
++        List<SavedTick<T>> ticks = new ArrayList<>(this.count());
+         if (this.pendingTicks != null) {
+             ticks.addAll(this.pendingTicks);
+         }
+ 
+-        List<ScheduledTick<T>> sortedTicks = new ArrayList<>(this.tickQueue);
++        List<ScheduledTick<T>> sortedTicks = new ArrayList<>(this.scheduledTickCount);
++        if (this.groupedTicks == null) {
++            sortedTicks.addAll(this.tickQueue);
++        } else {
++            for (final TickBucket<T> bucket : this.groupedTicks.values()) {
++                if (bucket.ticks == null) {
++                    sortedTicks.add(bucket.singleTick);
++                } else {
++                    sortedTicks.addAll(bucket.ticks);
++                }
++            }
++        }
+         sortedTicks.sort(SUB_TICK_ORDERING);
+ 
+         for (ScheduledTick<T> tick : sortedTicks) {
+@@ -143,4 +244,52 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+         this.pendingTicks = null;
+     }
++
++    private static final class TickBucket<T> {
++        private @Nullable ScheduledTick<T> singleTick;
++        private @Nullable Queue<ScheduledTick<T>> ticks;
++        private long lastSubTickOrder;
++
++        private TickBucket(final ScheduledTick<T> tick) {
++            this.singleTick = tick;
++            this.lastSubTickOrder = tick.subTickOrder();
++        }
++
++        private void add(final ScheduledTick<T> tick) {
++            Queue<ScheduledTick<T>> queue = this.ticks;
++            if (queue == null) {
++                queue = new ArrayDeque<>(2);
++                queue.add(this.singleTick);
++                this.singleTick = null;
++                this.ticks = queue;
++            }
++
++            // Copied ticks and ticks unpacked after a fresh schedule can arrive out of order.
++            if (tick.subTickOrder() < this.lastSubTickOrder && queue instanceof ArrayDeque<?>) {
++                final Queue<ScheduledTick<T>> sorted = new PriorityQueue<>(queue.size() + 1, SUB_TICK_ORDERING);
++                sorted.addAll(queue);
++                queue = sorted;
++                this.ticks = sorted;
++            }
++            queue.add(tick);
++            this.lastSubTickOrder = tick.subTickOrder();
++        }
++
++        private @Nullable ScheduledTick<T> peek() {
++            return this.ticks == null ? this.singleTick : this.ticks.peek();
++        }
++
++        private @Nullable ScheduledTick<T> poll() {
++            if (this.ticks != null) {
++                return this.ticks.poll();
++            }
++            final ScheduledTick<T> tick = this.singleTick;
++            this.singleTick = null;
++            return tick;
++        }
++
++        private Stream<ScheduledTick<T>> stream() {
++            return this.ticks == null ? Stream.ofNullable(this.singleTick) : this.ticks.stream();
++        }
++    }
+ }
