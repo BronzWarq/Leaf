@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 14:53:46 +0000
+Subject: [PATCH] Spend spare tick time on due chunk autosaves
+
+Inspired by C2ME enhanced autosave. Reuse the regular save queue and charge idle writes against the next autosave allowance.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 4c028e589a7c2034d18936e6fe24ef4ac65c2434..4bc85df65491e3d9aea00139b92fa9d0346485c2 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -85,6 +85,7 @@ public final class ChunkHolderManager {
+     private final ServerLevel world;
+     private final ChunkTaskScheduler taskScheduler;
+     private long currentTick;
++    private int idleAutosavesForNextTick; // Leaf - Charge idle saves to the next regular autosave pass
+ 
+     private final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate = new ArrayDeque<>();
+     private final MultiThreadedQueue<NewChunkHolder> offThreadPendingFullLoadUpdate = new MultiThreadedQueue<>();
+@@ -243,7 +244,8 @@ public final class ChunkHolderManager {
+         final List<NewChunkHolder> reschedule = new ArrayList<>();
+         final long currentTick = this.currentTick;
+         final long maxSaveTime = currentTick - Math.max(1L, PlatformHooks.get().configAutoSaveInterval(this.world));
+-        final int maxToSave = PlatformHooks.get().configMaxAutoSavePerTick(this.world);
++        final int maxToSave = PlatformHooks.get().configMaxAutoSavePerTick(this.world) - this.idleAutosavesForNextTick; // Leaf - Idle chunk autosaves
++        this.idleAutosavesForNextTick = 0; // Leaf - Idle chunk autosaves
+         for (int autoSaved = 0; autoSaved < maxToSave && !this.autoSaveQueue.isEmpty();) {
+             final NewChunkHolder holder = this.autoSaveQueue.first();
+ 
+@@ -270,6 +272,35 @@ public final class ChunkHolderManager {
+         }
+     }
+ 
++    // Leaf start - Idle chunk autosaves
++    public boolean tryIdleAutosave() {
++        if (this.autoSaveQueue.isEmpty() || this.taskScheduler.hasShutdown() || this.world.noSave()
++            || org.dreeam.leaf.config.modules.misc.DisableWorldDataSaving.shouldSkipSave(this.world)
++            || this.idleAutosavesForNextTick >= PlatformHooks.get().configMaxAutoSavePerTick(this.world)) {
++            return false;
++        }
++
++        final long interval = PlatformHooks.get().configAutoSaveInterval(this.world);
++        final NewChunkHolder holder = this.autoSaveQueue.first();
++        if (interval <= 0L || holder.lastAutoSave > this.currentTick - interval) {
++            return false;
++        }
++
++        this.autoSaveQueue.remove(holder);
++        holder.lastAutoSave = this.currentTick;
++        try {
++            if (holder.save(false) != null) {
++                ++this.idleAutosavesForNextTick;
++            }
++        } finally {
++            if (holder.getChunkStatus().isOrAfter(FullChunkStatus.FULL)) {
++                this.autoSaveQueue.add(holder);
++            }
++        }
++        return true;
++    }
++    // Leaf end - Idle chunk autosaves
++
+     public void saveAllChunks(final boolean flush, final boolean shutdown, final boolean logProgress,
+                               final boolean emergency) {
+         final List<NewChunkHolder> holders = this.getChunkHolders();
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 103dbb3112f04b76023f9f6e1fdfd744465c8a9e..a51904199cd8a0fb77f3347ad2d0affd4005dd5e 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1590,10 +1590,40 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     @Override
+     protected boolean pollTask() {
+         boolean mayHaveMoreTasks = this.packetProcessor.executeSinglePacket() | this.pollTaskInternal(); // Paper - improve tick loop - process packets while waiting inbetween ticks
++        if (!mayHaveMoreTasks && this.waitingForNextTick && org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.idleChunkAutosave
++                && this.running && !this.isSaving && !org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++            mayHaveMoreTasks = this.leaf$runIdleChunkAutosaves(); // Leaf - Idle chunk autosaves
++        }
+         this.mayHaveDelayedTasks = mayHaveMoreTasks;
+         return mayHaveMoreTasks;
+     }
+ 
++    // Leaf start - Idle chunk autosaves
++    private boolean leaf$runIdleChunkAutosaves() {
++        // Reserve time for the next tick. One chunk snapshot can still exceed the reserve.
++        final long deadline = this.nextTickTimeNanos - 2L * TimeUtil.NANOSECONDS_PER_MILLISECOND;
++        if (Util.getNanos() - deadline >= 0L) {
++            return false;
++        }
++        final ProfilerFiller profiler = Profiler.get();
++        profiler.push("leaf:idle_chunk_autosave");
++        this.isSaving = true;
++        boolean progressed = false;
++        try {
++            for (final ServerLevel level : this.getAllLevels()) {
++                if (Util.getNanos() - deadline >= 0L) {
++                    break;
++                }
++                progressed |= level.moonrise$getChunkTaskScheduler().chunkHolderManager.tryIdleAutosave();
++            }
++        } finally {
++            this.isSaving = false;
++            profiler.pop();
++        }
++        return progressed;
++    }
++    // Leaf end - Idle chunk autosaves
++
+     private boolean pollTaskInternal() {
+         if (super.pollTask()) {
+             this.moonrise$executeMidTickTasks(); // Paper - rewrite chunk system

@@ -30,6 +30,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static boolean onlyPlayerPushable = false;
     public static volatile long chunkQueueBudgetNanos;
     public static int maxInFlightChunksPerWorld;
+    public static boolean idleChunkAutosave;
 
     @Override
     public void onLoaded() {
@@ -111,6 +112,10 @@ public final class AsyncHighScaleProfile extends ConfigModule {
                 "Maximum unique chunks requested by players in each of the load and generation phases, per world. 0 disables the shared limit. Requires a restart.",
                 "每个世界中玩家请求的区块加载和生成阶段各自允许的唯一在途区块数。0 表示关闭共享限制，修改后需要重启。"));
         maxInFlightChunksPerWorld = enabled ? Math.max(0, maxInFlightChunks) : 0;
+        idleChunkAutosave = globalConfig.getBoolean(basePath() + ".idle-chunk-autosave", true,
+            globalConfig.pickStringRegionBased(
+                "Use time before the next tick to autosave due chunks. Each save consumes the next tick's per-world autosave quota.",
+                "在下一 tick 前的空闲时间保存已到期的区块，每次保存占用下一 tick 的世界自动保存配额。")) && enabled;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,
