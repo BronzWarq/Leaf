@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 16:40:00 +0000
+Subject: [PATCH] Resume saturated chunk admissions after capacity changes
+
+Adapt C2ME completion-driven admission to Moonrise. Retain the owning thread, shared world limits, rate limits, and lane demand while skipping unchanged saturated admissions.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index b591daa635e58e7ef269d04e96ba641a8440110c..035c26982d2a7f9bb33402fa925bb7653bdbde21 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -321,6 +321,9 @@ public final class RegionizedPlayerChunkLoader {
+         private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap loading = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+         // The sign records the lane chosen by the first requester. Its magnitude is the reference count.
+         private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap generating = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++        // A pending coordinate can be joined once its first request starts, even at the world limit.
++        private long loadAdmissionVersion;
++        private long fullAdmissionVersion;
+         private int promotions;
+         private int requestedLanes;
+         private int previouslyRequestedLanes;
+@@ -340,6 +343,9 @@ public final class RegionizedPlayerChunkLoader {
+                 return false;
+             }
+             this.loading.put(chunk, existing + 1);
++            if (existing == 0) {
++                ++this.loadAdmissionVersion;
++            }
+             this.loadPeak = Math.max(this.loadPeak, this.loading.size());
+             return true;
+         }
+@@ -363,6 +369,7 @@ public final class RegionizedPlayerChunkLoader {
+             }
+ 
+             this.generating.put(chunk, generate ? 1 : -1);
++            ++this.fullAdmissionVersion;
+             if (!generate) {
+                 ++this.promotions;
+             }
+@@ -373,8 +380,16 @@ public final class RegionizedPlayerChunkLoader {
+         private void end(final long chunk, final boolean generation) {
+             final var requests = generation ? this.generating : this.loading;
+             final int existing = requests.get(chunk);
+-            if (existing >= -1 && existing <= 1) {
++            if (existing == 0) {
++                return;
++            }
++            if (existing == 1 || existing == -1) {
+                 requests.remove(chunk);
++                if (generation) {
++                    ++this.fullAdmissionVersion;
++                } else {
++                    ++this.loadAdmissionVersion;
++                }
+                 if (existing == -1) {
+                     --this.promotions;
+                 }
+@@ -427,9 +442,8 @@ public final class RegionizedPlayerChunkLoader {
+                 }
+                 processedQueuedWork = true;
+             }
+-            final int blockedBefore = this.worldRequests == null ? 0 : this.worldRequests.blocked;
+             loader.updateQueues(currTime);
+-            if (firstAdmissionDeferral == -1 && this.worldRequests != null && this.worldRequests.blocked != blockedBefore) {
++            if (firstAdmissionDeferral == -1 && loader.deferredAdmission) {
+                 firstAdmissionDeferral = playerIndex;
+             }
+         }
+@@ -543,6 +557,10 @@ public final class RegionizedPlayerChunkLoader {
+         private final LongPriorityQueue generatingQueue;
+         private final LongHeapPriorityQueue genQueue = new LongHeapPriorityQueue(this.queueComparator);
+         private long[] deferredGenerationAdmissions; // Leaf - Check the other lane behind a blocked request
++        private long waitingLoadVersion = Long.MIN_VALUE;
++        private long waitingFullVersion = Long.MIN_VALUE;
++        private int waitingFullLanes;
++        private boolean deferredAdmission;
+         private final LongPriorityQueue loadingQueue;
+         private final LongHeapPriorityQueue loadQueue = new LongHeapPriorityQueue(this.queueComparator);
+ 
+@@ -824,6 +842,7 @@ public final class RegionizedPlayerChunkLoader {
+             if (this.removed) {
+                 throw new IllegalStateException("Ticking removed player chunk loader");
+             }
++            this.deferredAdmission = false;
+             // update rate limits
+             final double loadRate = this.getMaxChunkLoadRate();
+             final double genRate = this.getMaxChunkGenRate();
+@@ -862,18 +881,24 @@ public final class RegionizedPlayerChunkLoader {
+ 
+                 if (this.canGenerateChunks || this.isLoadedChunkGeneratable(pending)) {
+                     this.genQueue.enqueue(pendingLoadChunk);
++                    this.waitingFullVersion = Long.MIN_VALUE;
+                 } // else: don't want to generate, so just leave it loaded
+             }
+ 
+             // try to push more chunk loads
+             final long admissionLimit = this.worldRequests == null ? MAX_RATE : CAPPED_ADMISSIONS_PER_PHASE; // Leaf
+-            final long maxLoads = Math.max(0L, Math.min(admissionLimit, Math.min(this.loadQueue.size(), this.getMaxChunkLoads())));
++            final boolean waitingForLoad = this.worldRequests != null && !this.loadQueue.isEmpty()
++                && this.waitingLoadVersion == this.worldRequests.loadAdmissionVersion;
++            this.deferredAdmission = waitingForLoad;
++            final long maxLoads = waitingForLoad ? 0L : Math.max(0L, Math.min(admissionLimit, Math.min(this.loadQueue.size(), this.getMaxChunkLoads())));
+             final int maxLoadsThisTick = (int)this.chunkLoadTicketLimiter.takeAllocation(maxLoads);
+             if (maxLoadsThisTick > 0) {
+                 final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
+                 for (int i = 0; i < maxLoadsThisTick; ++i) {
+                     final long chunk = this.loadQueue.firstLong();
+                     if (this.worldRequests != null && !this.worldRequests.beginLoad(chunk)) {
++                        this.deferredAdmission = true;
++                        this.waitingLoadVersion = this.worldRequests.loadAdmissionVersion;
+                         break;
+                     }
+                     this.loadQueue.dequeueLong();
+@@ -932,12 +957,31 @@ public final class RegionizedPlayerChunkLoader {
+             }
+ 
+             // try to push more chunk generations
++            this.admitChunkGenerations(admissionLimit);
++
++            this.advanceTickingChunks();
++
++            if (this.sendQueuedChunks()) {
++                this.flushDelayedTicketOps();
++            }
++        }
++
++        private void admitChunkGenerations(final long admissionLimit) {
++            final WorldChunkRequests requests = this.worldRequests;
++            if (requests != null && !this.genQueue.isEmpty() && this.waitingFullVersion == requests.fullAdmissionVersion) {
++                this.deferredAdmission = true;
++                // Preserve both lanes' demand while the shared limit is saturated.
++                requests.requestedLanes |= this.waitingFullLanes;
++                return;
++            }
+             final long maxGens = Math.max(0L, Math.min(MAX_RATE, Math.min(this.genQueue.size(), this.getMaxChunkGenerates())));
+             final long maxGensThisTick = this.chunkGenerateTicketLimiter.takeAllocation(maxGens);
+             long ratedGensThisTick = 0L;
+             // Leaf - Include already-generated chunks in the admission batch without charging their generation rate.
+             final long generationAdmissionLimit = this.worldRequests == null ? this.genQueue.size() : admissionLimit;
+             int deferredAdmissions = 0;
++            int blockedLanes = 0;
++            boolean rateDeferred = false;
+             for (long admitted = 0L; admitted < generationAdmissionLimit && !this.genQueue.isEmpty();) {
+                 final long chunkKey = this.genQueue.firstLong();
+                 final int chunkX = CoordinateUtils.getChunkX(chunkKey);
+@@ -945,9 +989,15 @@ public final class RegionizedPlayerChunkLoader {
+                 final ChunkAccess chunk = ((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ);
+                 final boolean generate = chunk.getPersistedStatus() != ChunkStatus.FULL;
+                 // Only charge the player's generation rate for work that still needs generation.
+-                if ((generate && ratedGensThisTick >= maxGensThisTick)
+-                    || (this.worldRequests != null && !this.worldRequests.beginFullChunk(chunkKey, generate))) {
+-                    if (this.worldRequests == null || deferredAdmissions == GENERATION_ADMISSION_LOOKAHEAD) {
++                final boolean rateLimited = generate && ratedGensThisTick >= maxGensThisTick;
++                final boolean admissionBlocked = !rateLimited && requests != null && !requests.beginFullChunk(chunkKey, generate);
++                if (rateLimited || admissionBlocked) {
++                    rateDeferred |= rateLimited;
++                    if (admissionBlocked) {
++                        this.deferredAdmission = true;
++                        blockedLanes |= generate ? WorldChunkRequests.GENERATION : WorldChunkRequests.PROMOTION;
++                    }
++                    if (requests == null || deferredAdmissions == GENERATION_ADMISSION_LOOKAHEAD) {
+                         break;
+                     }
+                     if (this.deferredGenerationAdmissions == null) {
+@@ -979,9 +1029,15 @@ public final class RegionizedPlayerChunkLoader {
+             for (int i = 0; i < deferredAdmissions; ++i) {
+                 this.genQueue.enqueue(this.deferredGenerationAdmissions[i]);
+             }
++            if (requests != null && blockedLanes != 0 && !rateDeferred && requests.generating.size() == requests.limit) {
++                this.waitingFullVersion = requests.fullAdmissionVersion;
++                this.waitingFullLanes = blockedLanes;
++            }
+             // take the allocations we actually used
+             this.chunkGenerateTicketLimiter.returnUnused(maxGensThisTick - ratedGensThisTick);
++        }
+ 
++        private void advanceTickingChunks() {
+             // try to pull ticking chunks
+             while (!this.tickingQueue.isEmpty()) {
+                 final long pendingTicking = this.tickingQueue.firstLong();
+@@ -1008,10 +1064,6 @@ public final class RegionizedPlayerChunkLoader {
+                     throw new IllegalStateException("Previous state should be " + CHUNK_TICKET_STAGE_GENERATED + ", not " + prev);
+                 }
+             }
+-
+-            if (this.sendQueuedChunks()) {
+-                this.flushDelayedTicketOps();
+-            }
+         }
+ 
+         // Leaf start - Client-aware Moonrise chunk sending
+@@ -1241,6 +1293,8 @@ public final class RegionizedPlayerChunkLoader {
+             }
+ 
+             ++this.sendQueueRevision; // Leaf - Detect queue rebuilds during post-processing
++            this.waitingLoadVersion = Long.MIN_VALUE;
++            this.waitingFullVersion = Long.MIN_VALUE;
+             this.sendQueue.clear();
+             this.tickingQueue.clear();
+             this.generatingQueue.clear();
