@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 15:24:08 +0000
+Subject: [PATCH] Send ready player chunks past unfinished neighbours
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 07eb2736b557173ab6af89fae2f1d5038829d70a..37a2bade816d4520eb654383b4be91f003776b3b 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -410,6 +410,7 @@ public final class RegionizedPlayerChunkLoader {
+     }
+ 
+     public static final class PlayerChunkLoaderData {
++        private static final int SEND_QUEUE_LOOKAHEAD = 8; // Leaf - Let ready chunks pass unfinished neighbours
+         private static final int CAPPED_ADMISSIONS_PER_PHASE = 8; // Leaf - Share world admission slots among players
+         private static final int CAPPED_COMPLETION_CHECKS_PER_PHASE = 16; // Leaf - Bound out-of-order completion checks
+ 
+@@ -501,6 +502,8 @@ public final class RegionizedPlayerChunkLoader {
+             );
+         };
+         private final LongHeapPriorityQueue sendQueue = new LongHeapPriorityQueue(this.queueComparator);
++        private long[] deferredSends; // Leaf - Let ready chunks pass unfinished neighbours
++        private long sendQueueRevision; // Leaf - Detect queue rebuilds during post-processing
+         private final LongHeapPriorityQueue tickingQueue = new LongHeapPriorityQueue(this.queueComparator);
+         private final LongPriorityQueue generatingQueue;
+         private final LongHeapPriorityQueue genQueue = new LongHeapPriorityQueue(this.queueComparator);
+@@ -967,26 +970,26 @@ public final class RegionizedPlayerChunkLoader {
+             final long maxSendsThisTick = this.chunkSendLimiter.takeAllocation(maxSends);
+             // we do not return sends that we took from the allocation back because we want to limit the max send rate, not target it
+             for (long i = 0; i < maxSendsThisTick; ++i) {
+-                final long pendingSend = this.sendQueue.firstLong();
+-                final int pendingSendX = CoordinateUtils.getChunkX(pendingSend);
+-                final int pendingSendZ = CoordinateUtils.getChunkZ(pendingSend);
+-                final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(pendingSendX, pendingSendZ);
+-                if (!this.areNeighboursGenerated(pendingSendX, pendingSendZ, 1) || !TickThread.isTickThreadFor(this.world, pendingSendX, pendingSendZ)) {
+-                    // nothing to do
+-                    // the target chunk may not be owned by this region, but this should be resolved in the future
++                final LevelChunk chunk = this.takeReadyChunkToSend(); // Leaf - Let ready chunks pass unfinished neighbours
++                if (chunk == null) {
+                     break;
+                 }
++                final ChunkPos pendingSend = chunk.getPos();
+                 if (!((ChunkSystemLevelChunk)chunk).moonrise$isPostProcessingDone()) {
+                     // not yet post-processed, need to do this so that tile entities can properly be sent to clients
++                    final long revision = this.sendQueueRevision; // Leaf - This chunk is no longer at the head of the queue
+                     chunk.postProcessGeneration(this.world);
+-                    // check if there was any recursive action
+-                    if (this.removed || this.sendQueue.isEmpty() || this.sendQueue.firstLong() != pendingSend) {
++                    // A recursive view update may have rebuilt its queue or removed this player.
++                    if (this.removed || this.sendQueueRevision != revision) {
+                         return;
+-                    } // else: good to dequeue and send, fall through
++                    }
++                    if (this.readyChunkToSend(pendingSend.x(), pendingSend.z()) != chunk) {
++                        this.sendQueue.enqueue(pendingSend.longKey());
++                        break;
++                    }
+                 }
+-                this.sendQueue.dequeueLong();
+ 
+-                this.sendChunk(pendingSendX, pendingSendZ);
++                this.sendChunk(pendingSend.x(), pendingSend.z());
+ 
+                 if (this.removed) {
+                     // sendChunk may invoke plugin logic
+@@ -997,6 +1000,47 @@ public final class RegionizedPlayerChunkLoader {
+             this.flushDelayedTicketOps();
+         }
+ 
++        // Leaf start - Let ready chunks pass unfinished neighbours
++        private LevelChunk readyChunkToSend(final int chunkX, final int chunkZ) {
++            if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ) || !this.areNeighboursGenerated(chunkX, chunkZ, 1)) {
++                return null;
++            }
++            return ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
++        }
++
++        private LevelChunk takeReadyChunkToSend() {
++            int deferred = 0;
++            do {
++                if (this.sendQueue.isEmpty()) {
++                    break;
++                }
++                final long key = this.sendQueue.firstLong();
++                final LevelChunk chunk = this.readyChunkToSend(CoordinateUtils.getChunkX(key), CoordinateUtils.getChunkZ(key));
++                if (chunk != null) {
++                    this.sendQueue.dequeueLong();
++                    // Restore skipped entries before anything can invoke a plugin or rebuild the view.
++                    this.restoreDeferredSends(deferred);
++                    return chunk;
++                }
++                if (deferred == SEND_QUEUE_LOOKAHEAD) {
++                    break;
++                }
++                if (this.deferredSends == null) {
++                    this.deferredSends = new long[SEND_QUEUE_LOOKAHEAD];
++                }
++                this.deferredSends[deferred++] = this.sendQueue.dequeueLong();
++            } while (true);
++            this.restoreDeferredSends(deferred);
++            return null;
++        }
++
++        private void restoreDeferredSends(final int count) {
++            for (int i = 0; i < count; ++i) {
++                this.sendQueue.enqueue(this.deferredSends[i]);
++            }
++        }
++        // Leaf end - Let ready chunks pass unfinished neighbours
++
+         private boolean schedulePlayerLoads(final LongArrayList chunks) {
+             // scheduleChunkLoad uses addTicket=false. Finish bookkeeping before propagating
+             // tickets, since propagation can invoke plugins and remove this player.
+@@ -1126,6 +1170,7 @@ public final class RegionizedPlayerChunkLoader {
+                 this.player.connection.send(this.updateClientSimulationDistance(tickViewDistance));
+             }
+ 
++            ++this.sendQueueRevision; // Leaf - Detect queue rebuilds during post-processing
+             this.sendQueue.clear();
+             this.tickingQueue.clear();
+             this.generatingQueue.clear();
