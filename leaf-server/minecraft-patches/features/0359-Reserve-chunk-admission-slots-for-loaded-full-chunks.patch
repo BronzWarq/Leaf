@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 15:54:37 +0000
+Subject: [PATCH] Reserve chunk admission slots for loaded full chunks under
+ contention
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 3faca51b32227c4876b337dfd0fdc4e01bc55149..b591daa635e58e7ef269d04e96ba641a8440110c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -314,40 +314,72 @@ public final class RegionizedPlayerChunkLoader {
+     private final WorldChunkRequests worldRequests;
+ 
+     private static final class WorldChunkRequests {
++        private static final int GENERATION = 1;
++        private static final int PROMOTION = 2;
+         private final int limit;
++        private final int promotionQuota;
+         private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap loading = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++        // The sign records the lane chosen by the first requester. Its magnitude is the reference count.
+         private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap generating = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++        private int promotions;
++        private int requestedLanes;
++        private int previouslyRequestedLanes;
+         private int loadPeak;
+         private int generationPeak;
+         private int blocked;
+ 
+         private WorldChunkRequests(final int limit) {
+             this.limit = limit;
++            this.promotionQuota = limit < 2 ? 0 : Math.max(1, limit / 8);
+         }
+ 
+-        private boolean begin(final long chunk, final boolean generation) {
+-            final var requests = generation ? this.generating : this.loading;
+-            final int existing = requests.get(chunk);
+-            if (existing == 0 && requests.size() >= this.limit) {
++        private boolean beginLoad(final long chunk) {
++            final int existing = this.loading.get(chunk);
++            if (existing == 0 && this.loading.size() >= this.limit) {
+                 ++this.blocked;
+                 return false;
+             }
+-            requests.put(chunk, existing + 1);
+-            if (generation) {
+-                this.generationPeak = Math.max(this.generationPeak, requests.size());
+-            } else {
+-                this.loadPeak = Math.max(this.loadPeak, requests.size());
++            this.loading.put(chunk, existing + 1);
++            this.loadPeak = Math.max(this.loadPeak, this.loading.size());
++            return true;
++        }
++
++        private boolean beginFullChunk(final long chunk, final boolean generate) {
++            final int existing = this.generating.get(chunk);
++            if (existing != 0) {
++                this.generating.put(chunk, existing + Integer.signum(existing));
++                return true;
++            }
++
++            this.requestedLanes |= generate ? GENERATION : PROMOTION;
++            final int total = this.generating.size();
++            final boolean competing = this.promotionQuota != 0
++                && (this.requestedLanes | this.previouslyRequestedLanes) == (GENERATION | PROMOTION);
++            final int used = generate ? total - this.promotions : this.promotions;
++            final int quota = generate ? this.limit - this.promotionQuota : this.promotionQuota;
++            if (total >= this.limit || (competing && used >= quota)) {
++                ++this.blocked;
++                return false;
++            }
++
++            this.generating.put(chunk, generate ? 1 : -1);
++            if (!generate) {
++                ++this.promotions;
+             }
++            this.generationPeak = Math.max(this.generationPeak, total + 1);
+             return true;
+         }
+ 
+         private void end(final long chunk, final boolean generation) {
+             final var requests = generation ? this.generating : this.loading;
+             final int existing = requests.get(chunk);
+-            if (existing <= 1) {
++            if (existing >= -1 && existing <= 1) {
+                 requests.remove(chunk);
++                if (existing == -1) {
++                    --this.promotions;
++                }
+             } else {
+-                requests.put(chunk, existing - 1);
++                requests.put(chunk, existing - Integer.signum(existing));
+             }
+         }
+ 
+@@ -356,6 +388,8 @@ public final class RegionizedPlayerChunkLoader {
+             this.loadPeak = this.loading.size();
+             this.generationPeak = this.generating.size();
+             this.blocked = 0;
++            this.previouslyRequestedLanes = this.requestedLanes;
++            this.requestedLanes = 0;
+         }
+     }
+     // Leaf end - Bound in-flight chunk requests per world
+@@ -413,6 +447,7 @@ public final class RegionizedPlayerChunkLoader {
+         private static final int SEND_QUEUE_LOOKAHEAD = 8; // Leaf - Let ready chunks pass unfinished neighbours
+         private static final int CAPPED_ADMISSIONS_PER_PHASE = 8; // Leaf - Share world admission slots among players
+         private static final int CAPPED_COMPLETION_CHECKS_PER_PHASE = 16; // Leaf - Bound out-of-order completion checks
++        private static final int GENERATION_ADMISSION_LOOKAHEAD = 8; // Leaf - Check the other lane behind a blocked request
+ 
+         private static final AtomicLong ID_GENERATOR = new AtomicLong();
+         private final long id = ID_GENERATOR.incrementAndGet();
+@@ -507,6 +542,7 @@ public final class RegionizedPlayerChunkLoader {
+         private final LongHeapPriorityQueue tickingQueue = new LongHeapPriorityQueue(this.queueComparator);
+         private final LongPriorityQueue generatingQueue;
+         private final LongHeapPriorityQueue genQueue = new LongHeapPriorityQueue(this.queueComparator);
++        private long[] deferredGenerationAdmissions; // Leaf - Check the other lane behind a blocked request
+         private final LongPriorityQueue loadingQueue;
+         private final LongHeapPriorityQueue loadQueue = new LongHeapPriorityQueue(this.queueComparator);
+ 
+@@ -837,7 +873,7 @@ public final class RegionizedPlayerChunkLoader {
+                 final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
+                 for (int i = 0; i < maxLoadsThisTick; ++i) {
+                     final long chunk = this.loadQueue.firstLong();
+-                    if (this.worldRequests != null && !this.worldRequests.begin(chunk, false)) {
++                    if (this.worldRequests != null && !this.worldRequests.beginLoad(chunk)) {
+                         break;
+                     }
+                     this.loadQueue.dequeueLong();
+@@ -901,20 +937,24 @@ public final class RegionizedPlayerChunkLoader {
+             long ratedGensThisTick = 0L;
+             // Leaf - Include already-generated chunks in the admission batch without charging their generation rate.
+             final long generationAdmissionLimit = this.worldRequests == null ? this.genQueue.size() : admissionLimit;
+-            for (long admitted = 0L; admitted < generationAdmissionLimit && !this.genQueue.isEmpty(); ++admitted) {
++            int deferredAdmissions = 0;
++            for (long admitted = 0L; admitted < generationAdmissionLimit && !this.genQueue.isEmpty();) {
+                 final long chunkKey = this.genQueue.firstLong();
+                 final int chunkX = CoordinateUtils.getChunkX(chunkKey);
+                 final int chunkZ = CoordinateUtils.getChunkZ(chunkKey);
+                 final ChunkAccess chunk = ((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ);
+                 final boolean generate = chunk.getPersistedStatus() != ChunkStatus.FULL;
+-                if (generate) {
+-                    // only rate limit actual generations
+-                    if ((ratedGensThisTick + 1L) > maxGensThisTick) {
++                // Only charge the player's generation rate for work that still needs generation.
++                if ((generate && ratedGensThisTick >= maxGensThisTick)
++                    || (this.worldRequests != null && !this.worldRequests.beginFullChunk(chunkKey, generate))) {
++                    if (this.worldRequests == null || deferredAdmissions == GENERATION_ADMISSION_LOOKAHEAD) {
+                         break;
+                     }
+-                }
+-                if (this.worldRequests != null && !this.worldRequests.begin(chunkKey, true)) {
+-                    break;
++                    if (this.deferredGenerationAdmissions == null) {
++                        this.deferredGenerationAdmissions = new long[GENERATION_ADMISSION_LOOKAHEAD];
++                    }
++                    this.deferredGenerationAdmissions[deferredAdmissions++] = this.genQueue.dequeueLong();
++                    continue;
+                 }
+                 if (generate) {
+                     ++ratedGensThisTick;
+@@ -934,6 +974,10 @@ public final class RegionizedPlayerChunkLoader {
+                     )
+                 );
+                 this.generatingQueue.enqueue(chunkKey);
++                ++admitted;
++            }
++            for (int i = 0; i < deferredAdmissions; ++i) {
++                this.genQueue.enqueue(this.deferredGenerationAdmissions[i]);
+             }
+             // take the allocations we actually used
+             this.chunkGenerateTicketLimiter.returnUnused(maxGensThisTick - ratedGensThisTick);
