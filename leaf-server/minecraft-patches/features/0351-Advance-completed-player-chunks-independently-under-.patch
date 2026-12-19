@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 14:53:46 +0000
+Subject: [PATCH] Advance completed player chunks independently under a shared
+ limit
+
+Check admitted requests in a rotating queue and admit small batches per player. Completion handling takes inspiration from the C2ME No-Tick View Distance loader.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 8b512c8852effe4079d55498e43cbdff439c634b..07eb2736b557173ab6af89fae2f1d5038829d70a 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -18,10 +18,12 @@ import ca.spottedleaf.moonrise.patches.chunk_system.ticket.ChunkSystemTicketType
+ import ca.spottedleaf.moonrise.patches.chunk_system.util.ParallelSearchRadiusIteration;
+ import com.google.gson.JsonObject;
+ import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
++import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+ import it.unimi.dsi.fastutil.longs.LongArrayList;
+ import it.unimi.dsi.fastutil.longs.LongComparator;
+ import it.unimi.dsi.fastutil.longs.LongHeapPriorityQueue;
+ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
++import it.unimi.dsi.fastutil.longs.LongPriorityQueue;
+ import net.minecraft.network.protocol.Packet;
+ import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
+ import net.minecraft.network.protocol.game.ClientboundSetChunkCacheCenterPacket;
+@@ -364,8 +366,8 @@ public final class RegionizedPlayerChunkLoader {
+         final long currTime = System.nanoTime();
+         final ServerPlayer[] players = this.world.players().toArray(EMPTY_PLAYERS);
+         final long budgetNanos = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.chunkQueueBudgetNanos;
+-        int nextIndex = 0;
+         int index = (budgetNanos > 0L || this.worldRequests != null) && this.nextQueuePlayer < players.length ? this.nextQueuePlayer : 0;
++        int nextIndex = this.worldRequests != null && index + 1 < players.length ? index + 1 : 0;
+         boolean processedQueuedWork = false;
+         int deferredPlayers = 0;
+         int firstAdmissionDeferral = -1;
+@@ -397,7 +399,7 @@ public final class RegionizedPlayerChunkLoader {
+                 firstAdmissionDeferral = playerIndex;
+             }
+         }
+-        this.nextQueuePlayer = firstAdmissionDeferral == -1 ? nextIndex : firstAdmissionDeferral;
++        this.nextQueuePlayer = deferredPlayers != 0 || firstAdmissionDeferral == -1 ? nextIndex : firstAdmissionDeferral;
+         if (this.worldRequests != null) {
+             this.worldRequests.finishTick();
+         }
+@@ -408,6 +410,8 @@ public final class RegionizedPlayerChunkLoader {
+     }
+ 
+     public static final class PlayerChunkLoaderData {
++        private static final int CAPPED_ADMISSIONS_PER_PHASE = 8; // Leaf - Share world admission slots among players
++        private static final int CAPPED_COMPLETION_CHECKS_PER_PHASE = 16; // Leaf - Bound out-of-order completion checks
+ 
+         private static final AtomicLong ID_GENERATOR = new AtomicLong();
+         private final long id = ID_GENERATOR.incrementAndGet();
+@@ -498,9 +502,9 @@ public final class RegionizedPlayerChunkLoader {
+         };
+         private final LongHeapPriorityQueue sendQueue = new LongHeapPriorityQueue(this.queueComparator);
+         private final LongHeapPriorityQueue tickingQueue = new LongHeapPriorityQueue(this.queueComparator);
+-        private final LongHeapPriorityQueue generatingQueue = new LongHeapPriorityQueue(this.queueComparator);
++        private final LongPriorityQueue generatingQueue;
+         private final LongHeapPriorityQueue genQueue = new LongHeapPriorityQueue(this.queueComparator);
+-        private final LongHeapPriorityQueue loadingQueue = new LongHeapPriorityQueue(this.queueComparator);
++        private final LongPriorityQueue loadingQueue;
+         private final LongHeapPriorityQueue loadQueue = new LongHeapPriorityQueue(this.queueComparator);
+ 
+         private volatile boolean removed;
+@@ -509,6 +513,11 @@ public final class RegionizedPlayerChunkLoader {
+             this.world = world;
+             this.player = player;
+             this.worldRequests = ((ChunkSystemServerLevel)world).moonrise$getPlayerChunkLoader().worldRequests;
++            // Leaf start - Advance completed requests independently when sharing admission slots
++            // These queues only observe already-admitted work. Admission, sending and ticking retain their own priorities.
++            this.loadingQueue = this.worldRequests == null ? new LongHeapPriorityQueue(this.queueComparator) : new LongArrayFIFOQueue();
++            this.generatingQueue = this.worldRequests == null ? new LongHeapPriorityQueue(this.queueComparator) : new LongArrayFIFOQueue();
++            // Leaf end - Advance completed requests independently when sharing admission slots
+         }
+ 
+         private void flushDelayedTicketOps() {
+@@ -786,14 +795,19 @@ public final class RegionizedPlayerChunkLoader {
+             this.chunkSendLimiter.tick(time, sendRate, INITIAL_ALLOCATION_FACTOR);
+ 
+             // try to progress chunk loads
+-            while (!this.loadingQueue.isEmpty()) {
++            final int completionCheckLimit = this.worldRequests == null ? Integer.MAX_VALUE : CAPPED_COMPLETION_CHECKS_PER_PHASE; // Leaf
++            for (int remaining = Math.min(this.loadingQueue.size(), completionCheckLimit); remaining > 0; --remaining) {
+                 final long pendingLoadChunk = this.loadingQueue.firstLong();
+                 final int pendingChunkX = CoordinateUtils.getChunkX(pendingLoadChunk);
+                 final int pendingChunkZ = CoordinateUtils.getChunkZ(pendingLoadChunk);
+                 final ChunkAccess pending = ((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(pendingChunkX, pendingChunkZ);
+                 if (pending == null) {
+-                    // nothing to do here
+-                    break;
++                    if (this.worldRequests == null) {
++                        break;
++                    }
++                    // Leaf - An unfinished request must not hold up completed requests behind it.
++                    this.loadingQueue.enqueue(this.loadingQueue.dequeueLong());
++                    continue;
+                 }
+                 // chunk has loaded, so we can take it out of the queue
+                 this.loadingQueue.dequeueLong();
+@@ -813,7 +827,8 @@ public final class RegionizedPlayerChunkLoader {
+             }
+ 
+             // try to push more chunk loads
+-            final long maxLoads = Math.max(0L, Math.min(MAX_RATE, Math.min(this.loadQueue.size(), this.getMaxChunkLoads())));
++            final long admissionLimit = this.worldRequests == null ? MAX_RATE : CAPPED_ADMISSIONS_PER_PHASE; // Leaf
++            final long maxLoads = Math.max(0L, Math.min(admissionLimit, Math.min(this.loadQueue.size(), this.getMaxChunkLoads())));
+             final int maxLoadsThisTick = (int)this.chunkLoadTicketLimiter.takeAllocation(maxLoads);
+             if (maxLoadsThisTick > 0) {
+                 final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
+@@ -843,14 +858,17 @@ public final class RegionizedPlayerChunkLoader {
+             }
+ 
+             // try to progress chunk generations
+-            while (!this.generatingQueue.isEmpty()) {
++            for (int remaining = Math.min(this.generatingQueue.size(), completionCheckLimit); remaining > 0; --remaining) {
+                 final long pendingGenChunk = this.generatingQueue.firstLong();
+                 final int pendingChunkX = CoordinateUtils.getChunkX(pendingGenChunk);
+                 final int pendingChunkZ = CoordinateUtils.getChunkZ(pendingGenChunk);
+                 final LevelChunk pending = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(pendingChunkX, pendingChunkZ);
+                 if (pending == null) {
+-                    // nothing to do here
+-                    break;
++                    if (this.worldRequests == null) {
++                        break;
++                    }
++                    this.generatingQueue.enqueue(this.generatingQueue.dequeueLong());
++                    continue;
+                 }
+ 
+                 // chunk has generated, so we can take it out of queue
+@@ -878,7 +896,9 @@ public final class RegionizedPlayerChunkLoader {
+             final long maxGens = Math.max(0L, Math.min(MAX_RATE, Math.min(this.genQueue.size(), this.getMaxChunkGenerates())));
+             final long maxGensThisTick = this.chunkGenerateTicketLimiter.takeAllocation(maxGens);
+             long ratedGensThisTick = 0L;
+-            while (!this.genQueue.isEmpty()) {
++            // Leaf - Include already-generated chunks in the admission batch without charging their generation rate.
++            final long generationAdmissionLimit = this.worldRequests == null ? this.genQueue.size() : admissionLimit;
++            for (long admitted = 0L; admitted < generationAdmissionLimit && !this.genQueue.isEmpty(); ++admitted) {
+                 final long chunkKey = this.genQueue.firstLong();
+                 final int chunkX = CoordinateUtils.getChunkX(chunkKey);
+                 final int chunkZ = CoordinateUtils.getChunkZ(chunkKey);
