@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 13:36:38 +0000
+Subject: [PATCH] Specialize full density cells and reuse prefilled material
+ density
+
+Adapt the fixed-height interpolation and material density reuse techniques in RelativityMC/C2ME-fabric dev/26.3.0 (82d99eb). Preserve the float recurrence and scope the material cache to a single context and buffer lifetime.
+
+Source license: LGPL-3.0-only.
+
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+index 69e7106a9006f8b3f48f201d2d0c996e83d8e6be..02babb2c9404a67fd6b01c759c9de552660ec73e 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+@@ -172,6 +172,11 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+             int x1 = Math.min(this.cellSizeXz, outputVolume.sizeX() - cellOutputX) - 1;
+             int y1 = Math.min(this.cellSizeY, outputVolume.sizeY() - cellOutputY) - 1;
+             int z1 = Math.min(this.cellSizeXz, outputVolume.sizeZ() - cellOutputZ) - 1;
++            // Leaf - C2ME: specialize the contiguous column writes for common full cells.
++            final int fullCellHeight = x0 == 0 && y0 == 0 && z0 == 0
++                && x1 == this.cellSizeXz - 1 && y1 == this.cellSizeY - 1 && z1 == this.cellSizeXz - 1
++                ? this.cellSizeY : 0;
++            final int columnLength = y1 - y0 + 1;
+ 
+             for (int z = z0; z <= z1; z++) {
+                 int outputZ = cellOutputZ + z;
+@@ -190,14 +195,25 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+                     float value = v_0_ + valueStep * y0;
+                     int outputIndex = outputVolume.indexUnchecked(outputX, cellOutputY + y0, outputZ);
+ 
+-                    for (int y = y0; y <= y1; y++) {
+-                        outputBuffer.set(outputIndex++, value);
+-                        value += valueStep;
++                    // Leaf start - C2ME: constant trip counts allow the JIT to unroll the column.
++                    switch (fullCellHeight) {
++                        case 2 -> fillColumn(outputBuffer, outputIndex, value, valueStep, 2);
++                        case 4 -> fillColumn(outputBuffer, outputIndex, value, valueStep, 4);
++                        case 8 -> fillColumn(outputBuffer, outputIndex, value, valueStep, 8);
++                        default -> fillColumn(outputBuffer, outputIndex, value, valueStep, columnLength);
+                     }
++                    // Leaf end - C2ME
+                 }
+             }
+         }
+ 
++        private static void fillColumn(final DensityBuffer buffer, final int index, float value, final float step, final int length) {
++            for (int offset = 0; offset < length; ++offset) {
++                buffer.set(index + offset, value);
++                value += step;
++            }
++        }
++
+         @Override
+         public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
+             int xInCell = Math.floorMod(blockX, this.cellSizeXz);
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+index 45a42f68a2aff0f2dae5c7a1abca8c8c1ff81639..a0521de8ee95b91139672a9b03104333bdb90a46 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+@@ -39,6 +39,7 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+     private @Nullable DensityBuffer preliminarySurfaceBuffer;
+     private final Map<ResourceKey<NormalNoise>, DoubleSupplier> noiseSamplers2d = new IdentityHashMap<>();
+     private final Map<ResourceKey<NormalNoise>, DoubleSupplier> noiseSamplers3d = new IdentityHashMap<>();
++    private @Nullable Map<DensitySampler.Bound, MaterialRules.DensityGetter> prefilledDensityGetters; // Leaf - C2ME: reuse prefilled density for the same bound sampler
+     private long lastUpdateXZ = -9223372036854775807L;
+     private int blockX;
+     private int blockZ;
+@@ -68,6 +69,7 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+     public final ca.spottedleaf.moonrise.patches.chunk_gen.buffer_alloc.ThreadLocalFixedDensityBufferCache moonrise$removeDensityBufferAllocator() {
+         final ca.spottedleaf.moonrise.patches.chunk_gen.buffer_alloc.ThreadLocalFixedDensityBufferCache ret = this.allocator;
+         this.allocator = null;
++        this.prefilledDensityGetters = null; // Leaf - C2ME: discard references to the buffers before they return to the pool
+         return ret;
+     }
+     // Paper end - optimise chunk generation
+@@ -214,15 +216,28 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+     public MaterialRules.DensityGetter getDensitiesInChunk(final DensityFunction function, final boolean prefill) {
+         DensitySampler.Bound sampler = this.densitySamplers.get(function);
+         if (prefill) {
++            // Leaf start - C2ME: one prefilled volume per bound sampler and material context
++            Map<DensitySampler.Bound, MaterialRules.DensityGetter> getters = this.prefilledDensityGetters;
++            if (getters == null) {
++                this.prefilledDensityGetters = getters = new IdentityHashMap<>(2);
++            } else {
++                final MaterialRules.DensityGetter cached = getters.get(sampler);
++                if (cached != null) {
++                    return cached;
++                }
++            }
++            // Leaf end - C2ME
+             // Paper start - optimise chunk generation
+             // The allocations here are huge (typically 16x16x(1/2 world height)), and avoidable with pooling.
+             DensityBuffer buffer = this.allocator == null ? DensityBuffer.createUnpooled(this.expectedVolume.size()) : this.allocator.allocate(this.expectedVolume.size());
+             // Paper end - optimise chunk generation
+             sampler.sampleVolume(buffer, this.expectedVolume);
+-            return () -> {
++            final MaterialRules.DensityGetter getter = () -> {
+                 int index = this.expectedVolume.indexOfBlock(this.blockX, this.blockY, this.blockZ);
+                 return index == -1 ? sampler.sampleValue(this.blockX, this.blockY, this.blockZ) : buffer.get(index);
+             };
++            getters.put(sampler, getter); // Leaf - C2ME: reuse prefilled density
++            return getter;
+         } else {
+             return () -> sampler.sampleValue(this.blockX, this.blockY, this.blockZ);
+         }
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+index b339467cb268a023dd160d011bcc9ee94875fe01..8646994259c651098483d95e0b6e7e8470ec5cce 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialSystem.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+@@ -206,7 +206,7 @@ public class MaterialSystem {
+                 }
+             }
+         }
+-        BUFFERS_FOR_BUILD_SURFACE.get().release(); // Paper - optimise chunk generation
++        context.moonrise$removeDensityBufferAllocator().release(); // Paper - optimise chunk generation // Leaf - Drop cached density getters before recycling buffers
+     }
+ 
+     private static int getSurfaceGradientX(final ChunkAccess protoChunk, final int x, final int z) {
