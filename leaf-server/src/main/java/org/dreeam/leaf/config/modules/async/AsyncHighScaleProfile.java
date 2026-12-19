@@ -31,6 +31,7 @@ public final class AsyncHighScaleProfile extends ConfigModule {
     public static volatile long chunkQueueBudgetNanos;
     public static int maxInFlightChunksPerWorld;
     public static boolean idleChunkAutosave;
+    public static boolean clientAwareChunkSending;
 
     @Override
     public void onLoaded() {
@@ -116,6 +117,10 @@ public final class AsyncHighScaleProfile extends ConfigModule {
             globalConfig.pickStringRegionBased(
                 "Use time before the next tick to autosave due chunks. Each save consumes the next tick's per-world autosave quota.",
                 "在下一 tick 前的空闲时间保存已到期的区块，每次保存占用下一 tick 的世界自动保存配额。")) && enabled;
+        clientAwareChunkSending = globalConfig.getBoolean(basePath() + ".client-aware-chunk-sending", true,
+            globalConfig.pickStringRegionBased(
+                "Pace player chunk batches using client acknowledgements and network backpressure, within the server's send limit.",
+                "在服务端发送限制内，根据客户端确认和网络背压调节玩家区块批次。")) && enabled;
         skipPrimedTntSaves = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".skip-primed-tnt-saves", skipPrimedTntSaves);
         optimizeNonFlushPacketSending = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".optimize-non-flush-packets", optimizeNonFlushPacketSending);
         disableUselessParticles = enabled && !compatibilityMode && globalConfig.getBoolean(basePath() + ".disable-useless-particles", disableUselessParticles,

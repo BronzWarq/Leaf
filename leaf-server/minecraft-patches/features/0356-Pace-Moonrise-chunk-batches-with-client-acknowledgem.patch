@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 15:26:00 +0000
+Subject: [PATCH] Pace Moonrise chunk batches with client acknowledgements
+
+Apply the C2ME client-rate idea to Moonrise direct sends using the existing packet protocol. Respect both the configured server send cap and channel backpressure.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 37a2bade816d4520eb654383b4be91f003776b3b..3faca51b32227c4876b337dfd0fdc4e01bc55149 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -965,40 +965,66 @@ public final class RegionizedPlayerChunkLoader {
+                 }
+             }
+ 
+-            // try to pull sending chunks
+-            final long maxSends = Math.max(0L, Math.min(MAX_RATE, Math.min(this.sendQueue.size(), Integer.MAX_VALUE))); // note: no logic to track concurrent sends
+-            final long maxSendsThisTick = this.chunkSendLimiter.takeAllocation(maxSends);
+-            // we do not return sends that we took from the allocation back because we want to limit the max send rate, not target it
+-            for (long i = 0; i < maxSendsThisTick; ++i) {
+-                final LevelChunk chunk = this.takeReadyChunkToSend(); // Leaf - Let ready chunks pass unfinished neighbours
+-                if (chunk == null) {
+-                    break;
+-                }
+-                final ChunkPos pendingSend = chunk.getPos();
+-                if (!((ChunkSystemLevelChunk)chunk).moonrise$isPostProcessingDone()) {
+-                    // not yet post-processed, need to do this so that tile entities can properly be sent to clients
+-                    final long revision = this.sendQueueRevision; // Leaf - This chunk is no longer at the head of the queue
+-                    chunk.postProcessGeneration(this.world);
+-                    // A recursive view update may have rebuilt its queue or removed this player.
+-                    if (this.removed || this.sendQueueRevision != revision) {
+-                        return;
+-                    }
+-                    if (this.readyChunkToSend(pendingSend.x(), pendingSend.z()) != chunk) {
+-                        this.sendQueue.enqueue(pendingSend.longKey());
++            if (this.sendQueuedChunks()) {
++                this.flushDelayedTicketOps();
++            }
++        }
++
++        // Leaf start - Client-aware Moonrise chunk sending
++        private boolean sendQueuedChunks() {
++            if (this.sendQueue.isEmpty()) {
++                return true;
++            }
++            final var listener = this.player.connection;
++            final PlayerChunkSender chunkSender = listener.chunkSender;
++            final boolean clientAware = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.clientAwareChunkSending;
++            final long clientBudget = clientAware ? chunkSender.leaf$beginMoonriseBatch(listener) : MAX_RATE;
++            if (clientBudget <= 0L) {
++                return true;
++            }
++
++            try {
++                final long maxSends = Math.min(MAX_RATE, Math.min(this.sendQueue.size(), clientBudget));
++                final long maxSendsThisTick = this.chunkSendLimiter.takeAllocation(maxSends);
++                // Keep the existing server rate cap even when not all queued chunks are ready.
++                for (long i = 0; i < maxSendsThisTick; ++i) {
++                    final LevelChunk chunk = this.takeReadyChunkToSend(); // Leaf - Let ready chunks pass unfinished neighbours
++                    if (chunk == null) {
+                         break;
+                     }
+-                }
++                    final ChunkPos pendingSend = chunk.getPos();
++                    if (!((ChunkSystemLevelChunk)chunk).moonrise$isPostProcessingDone()) {
++                        // not yet post-processed, need to do this so that tile entities can properly be sent to clients
++                        final long revision = this.sendQueueRevision; // Leaf - This chunk is no longer at the head of the queue
++                        chunk.postProcessGeneration(this.world);
++                        // A recursive view update may have rebuilt its queue or removed this player.
++                        if (this.removed || this.sendQueueRevision != revision) {
++                            return false;
++                        }
++                        if (this.readyChunkToSend(pendingSend.x(), pendingSend.z()) != chunk) {
++                            this.sendQueue.enqueue(pendingSend.longKey());
++                            break;
++                        }
++                    }
+ 
+-                this.sendChunk(pendingSend.x(), pendingSend.z());
++                    if (clientAware) {
++                        chunkSender.leaf$recordMoonriseChunk(listener);
++                    }
++                    this.sendChunk(pendingSend.x(), pendingSend.z());
+ 
+-                if (this.removed) {
+-                    // sendChunk may invoke plugin logic
+-                    return;
++                    if (this.removed) {
++                        // sendChunk may invoke plugin logic
++                        return false;
++                    }
++                }
++                return true;
++            } finally {
++                if (clientAware) {
++                    chunkSender.leaf$finishMoonriseBatch(listener);
+                 }
+             }
+-
+-            this.flushDelayedTicketOps();
+         }
++        // Leaf end - Client-aware Moonrise chunk sending
+ 
+         // Leaf start - Let ready chunks pass unfinished neighbours
+         private LevelChunk readyChunkToSend(final int chunkX, final int chunkZ) {
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 98cc6e84576da4cebe46bbb4a0fca2f28129b669..43c991acbbddcaf425fb75cae2dfc617998bf08d 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -885,6 +885,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         return this.channel != null && this.channel.isOpen();
+     }
+ 
++    public boolean leaf$isChunkSendWritable() { // Leaf - Respect outbound backpressure when admitting a chunk batch
++        final Channel channel = this.channel;
++        return channel != null && channel.isActive() && channel.isWritable();
++    }
++
+     public boolean isConnecting() {
+         return this.channel == null;
+     }
+diff --git a/net/minecraft/server/network/PlayerChunkSender.java b/net/minecraft/server/network/PlayerChunkSender.java
+index 196c01fe5f200ed57e6f23e0939cac616305571a..97d6039a5d1cdf3344ae1ddd4dd4d3687828538c 100644
+--- a/net/minecraft/server/network/PlayerChunkSender.java
++++ b/net/minecraft/server/network/PlayerChunkSender.java
+@@ -32,6 +32,7 @@ public class PlayerChunkSender {
+     private float batchQuota;
+     private int unacknowledgedBatches;
+     private int maxUnacknowledgedBatches = 1;
++    private int moonriseBatchSize = -1; // Leaf - Client-aware Moonrise chunk sending
+ 
+     public PlayerChunkSender(final boolean memoryConnection) {
+         this.memoryConnection = memoryConnection;
+@@ -53,6 +54,9 @@ public class PlayerChunkSender {
+     }
+ 
+     public void sendNextChunks(final ServerPlayer player) {
++        if (this.moonriseBatchSize >= 0) { // Leaf - Keep recursive sends out of the open Moonrise batch
++            return;
++        }
+         if (this.unacknowledgedBatches < this.maxUnacknowledgedBatches) {
+             float maxBatchSize = Math.max(1.0F, this.desiredChunksPerTick);
+             this.batchQuota = Math.min(this.batchQuota + this.desiredChunksPerTick, maxBatchSize);
+@@ -78,6 +82,37 @@ public class PlayerChunkSender {
+         }
+     }
+ 
++    // Leaf start - Client-aware Moonrise chunk sending
++    public int leaf$beginMoonriseBatch(final ServerGamePacketListenerImpl listener) {
++        if (this.moonriseBatchSize >= 0 || this.unacknowledgedBatches >= this.maxUnacknowledgedBatches
++            || !listener.connection.leaf$isChunkSendWritable()) {
++            return 0;
++        }
++        this.batchQuota = Math.min(this.batchQuota + this.desiredChunksPerTick, Math.max(1.0F, this.desiredChunksPerTick));
++        final int quota = Mth.floor(this.batchQuota);
++        if (quota > 0) {
++            this.moonriseBatchSize = 0;
++        }
++        return quota;
++    }
++
++    public void leaf$recordMoonriseChunk(final ServerGamePacketListenerImpl listener) {
++        if (this.moonriseBatchSize++ == 0) {
++            ++this.unacknowledgedBatches;
++            listener.send(ClientboundChunkBatchStartPacket.INSTANCE);
++        }
++    }
++
++    public void leaf$finishMoonriseBatch(final ServerGamePacketListenerImpl listener) {
++        final int sent = this.moonriseBatchSize;
++        this.moonriseBatchSize = -1;
++        if (sent > 0) {
++            this.batchQuota -= sent;
++            listener.send(new ClientboundChunkBatchFinishedPacket(sent));
++        }
++    }
++    // Leaf end - Client-aware Moonrise chunk sending
++
+     public static void sendChunk(final ServerGamePacketListenerImpl connection, final ServerLevel level, final LevelChunk chunk) { // Paper - rewrite chunk system - public
+         // Paper start - Anti-Xray
+         final boolean shouldModify = level.chunkPacketBlockController.shouldModify(connection.player, chunk);
