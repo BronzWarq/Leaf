@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 15:26:53 +0000
+Subject: [PATCH] Use indexed counters for small block palettes
+
+Adapt Lithium small-palette counting and extend the same idea to Moonrise section recounts, preserving random-tick positions.
+
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+index 7b063fafacf032d951069c6a169b65db615fbdfb..f9e27e1e93f924717216273fa62e4c85287aa961 100644
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -421,9 +421,9 @@ public class SimpleBitStorage implements BitStorage {
+         final long mask = (1L << bits) - 1L;
+         final int size = this.size;
+ 
+-        if (bits <= 6) {
++        if (bits <= 8) { // Leaf - Count all local block palettes using indexed entries
+             final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[] byPaletteId = new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[1 << bits];
+-            final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = new java.util.ArrayList<>(1 << bits);
++            final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = new java.util.ArrayList<>(Math.min(1 << bits, palette.getSize())); // Leaf
+ 
+             int index = 0;
+ 
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index ca997efff60e33e44779766730c88ab731654fe9..f58e85063f9b8c46c3c021697decb30b4d2e4623 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -503,12 +503,26 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+ 
+     @Override
+     public void count(final PalettedContainer.CountConsumer<T> output) {
+-        if (this.data.palette.getSize() == 1) {
+-            output.accept(this.data.palette.valueFor(0), this.data.storage.getSize());
++        final Data<T> snapshot = this.data;
++        final Palette<T> palette = snapshot.palette;
++        final BitStorage storage = snapshot.storage;
++        if (palette.getSize() == 1) {
++            output.accept(palette.valueFor(0), storage.getSize());
++        // Leaf start - Count small palettes with indexed counters
++        } else if (storage.getBits() <= 8 && storage.getSize() <= Short.MAX_VALUE) {
++            // Index by the representable ID range so this also supports sparse IDs.
++            final short[] counts = new short[1 << storage.getBits()];
++            storage.getAll(id -> ++counts[id]);
++            for (int id = 0; id < counts.length; ++id) {
++                if (counts[id] != 0) {
++                    output.accept(palette.valueFor(id), counts[id]);
++                }
++            }
++        // Leaf end - Count small palettes with indexed counters
+         } else {
+             Int2IntOpenHashMap counts = new Int2IntOpenHashMap();
+-            this.data.storage.getAll(state -> counts.addTo(state, 1));
+-            counts.int2IntEntrySet().forEach(entry -> output.accept(this.data.palette.valueFor(entry.getIntKey()), entry.getIntValue()));
++            storage.getAll(state -> counts.addTo(state, 1));
++            counts.int2IntEntrySet().forEach(entry -> output.accept(palette.valueFor(entry.getIntKey()), entry.getIntValue()));
+         }
+     }
+ 
