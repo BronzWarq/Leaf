@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 16:43:46 +0000
+Subject: [PATCH] Batch noise samples with vertical shifts
+
+Extend the shifted C2ME-inspired sampler to XYZ shifts. Keep the existing Java noise stack and preserve per-point floating-point operations and octave order.
+
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+index 64071e68706f62b85484beca4ccf19c04eab8e35..751e30530d8483763c8bf29ad76695cad5227128 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+@@ -100,6 +100,17 @@ public record NoiseFunction(
+         implements DensitySampler {
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
++            if (volume.sizeY() >= 4 && volume.size() >= 32 && this.noise instanceof NoiseStack stack) {
++                try (ScopedDensityBuffer shiftBufferX = context.acquireBuffer(volume);
++                     ScopedDensityBuffer shiftBufferY = context.acquireBuffer(volume);
++                     ScopedDensityBuffer shiftBufferZ = context.acquireBuffer(volume)) {
++                    this.shiftX.sampleVolume(context, shiftBufferX, volume);
++                    this.shiftY.sampleVolume(context, shiftBufferY, volume);
++                    this.shiftZ.sampleVolume(context, shiftBufferZ, volume);
++                    stack.leaf$fillShiftedVolume(outputBuffer, shiftBufferX, shiftBufferY, shiftBufferZ, volume, this.xzScale, this.yScale);
++                }
++                return;
++            }
+             this.shiftX.sampleVolume(context, outputBuffer, volume);
+ 
+             try (ScopedDensityBuffer shiftYBuffer = context.acquireBuffer(volume)) {
+@@ -146,7 +157,7 @@ public record NoiseFunction(
+                      ScopedDensityBuffer shiftBufferZ = context.acquireBuffer(volume)) {
+                     this.shiftX.sampleVolume(context, shiftBufferX, volume);
+                     this.shiftZ.sampleVolume(context, shiftBufferZ, volume);
+-                    stack.leaf$fillShiftedXzVolume(outputBuffer, shiftBufferX, shiftBufferZ, volume, this.xzScale, this.yScale);
++                    stack.leaf$fillShiftedVolume(outputBuffer, shiftBufferX, null, shiftBufferZ, volume, this.xzScale, this.yScale);
+                 }
+                 return;
+             }
+diff --git a/net/minecraft/world/level/levelgen/synth/NoiseStack.java b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+index cd72c5ddb4f37e2989f2583206b85982f8ac86e1..d628c556f56fa4e2d67c75f01fc01716439c275d 100644
+--- a/net/minecraft/world/level/levelgen/synth/NoiseStack.java
++++ b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+@@ -6,6 +6,7 @@ import java.util.List;
+ import net.minecraft.util.Interval;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
++import org.jspecify.annotations.Nullable;
+ 
+ public class NoiseStack implements Noise {
+     protected final NoiseStack.Layer[] layers;
+@@ -64,12 +65,13 @@ public class NoiseStack implements Noise {
+         }
+     }
+ 
+-    // Leaf start - Batch horizontally shifted noise samples
++    // Leaf start - Batch shifted noise samples
+     // The destination is separate from the shift buffers. Fill one contiguous column per octave.
+-    public final void leaf$fillShiftedXzVolume(final DensityBuffer output, final DensityBuffer shiftX, final DensityBuffer shiftZ,
+-                                              final DensityVolume volume, final double xzScale, final double yScale) {
++    public final void leaf$fillShiftedVolume(final DensityBuffer output, final DensityBuffer shiftX, final @Nullable DensityBuffer shiftY,
++                                            final DensityBuffer shiftZ, final DensityVolume volume, final double xzScale, final double yScale) {
+         final float[] values = output.values;
+         final float[] shiftsX = shiftX.values;
++        final float[] shiftsY = shiftY == null ? null : shiftY.values;
+         final float[] shiftsZ = shiftZ.values;
+         final int height = volume.sizeY();
+         java.util.Arrays.fill(values, 0, volume.size(), 0.0F);
+@@ -86,9 +88,10 @@ public class NoiseStack implements Noise {
+                     // Keep the addition and scaling order of the scalar sampler for every point.
+                     for (int y = 0; y < height; ++y) {
+                         final int index = start + y;
++                        final double baseY = volume.blockY(y) * yScale;
+                         values[index] += amplitude * octave.get(
+                             (baseX + shiftsX[index]) * frequency,
+-                            (volume.blockY(y) * yScale) * frequency,
++                            (shiftsY == null ? baseY : baseY + shiftsY[index]) * frequency,
+                             (baseZ + shiftsZ[index]) * frequency
+                         );
+                     }
+@@ -96,7 +99,7 @@ public class NoiseStack implements Noise {
+             }
+         }
+     }
+-    // Leaf end - Batch horizontally shifted noise samples
++    // Leaf end - Batch shifted noise samples
+ 
+     @VisibleForTesting
+     public Noise getLayer(final int index) {
