@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 19 Dec 2026 15:24:59 +0000
+Subject: [PATCH] Select the four closest aquifers with fixed comparisons
+
+Adapt the three-layer selection used in C2ME while retaining Leaf positional random sampling and the original order for equal distances.
+
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index 74720b793cd8f781c5f57aede22be73a1425eb51..15398646a1f842d0ffd9065439f90bb5b948043b 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -112,6 +112,7 @@ public interface Aquifer {
+         private final PositionalRandomFactory positionalRandomFactory;
+         private final Aquifer.@Nullable FluidStatus[] aquiferCache;
+         private final short[] aquiferPositionCache; // Leaf - Cache packed aquifer positions, adapting C2ME's optimization
++        private final long[] nearbyAquiferDistances = new long[12]; // Leaf - Select nearest aquifers with fixed comparisons
+         private final Aquifer.FluidPicker globalFluidPicker;
+         private final DensitySampler.Bound exclusion;
+         private boolean shouldScheduleFluidUpdate;
+@@ -221,64 +222,21 @@ public interface Aquifer {
+                 return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? Blocks.AIR.defaultBlockState() : Blocks.LAVA.defaultBlockState();
+             }
+ 
+-            int xAnchor = gridX(blockX + -5);
+-            int yAnchor = gridY(blockY + 1);
+-            int zAnchor = gridZ(blockZ + -5);
+-            int distanceSqr1 = Integer.MAX_VALUE;
+-            int distanceSqr2 = Integer.MAX_VALUE;
+-            int distanceSqr3 = Integer.MAX_VALUE;
+-            int distanceSqr4 = Integer.MAX_VALUE;
+-            int closestIndex1 = 0;
+-            int closestIndex2 = 0;
+-            int closestIndex3 = 0;
+-            int closestIndex4 = 0;
+-
+-            for (int x1 = 0; x1 <= 1; x1++) {
+-                for (int y1 = -1; y1 <= 1; y1++) {
+-                    for (int z1 = 0; z1 <= 1; z1++) {
+-                        int spacedGridX = xAnchor + x1;
+-                        int spacedGridY = yAnchor + y1;
+-                        int spacedGridZ = zAnchor + z1;
+-                        int index = this.getIndex(spacedGridX, spacedGridY, spacedGridZ);
+-                        short packedPosition = this.aquiferPositionCache[index];
+-                        if (packedPosition == -1) { // Leaf - Cache packed aquifer positions
+-                            RandomSource random = this.positionalRandomFactory.at(spacedGridX, spacedGridY, spacedGridZ);
+-                            packedPosition = (short) ((random.nextInt(10) << 8) | (random.nextInt(9) << 4) | random.nextInt(10)); // Leaf - Cache packed aquifer positions
+-                            this.aquiferPositionCache[index] = packedPosition; // Leaf - Cache packed aquifer positions
+-                        }
+-
+-                        int dx = fromGridX(spacedGridX, (packedPosition >>> 8) & 15) - blockX; // Leaf - Cache packed aquifer positions
+-                        int dy = fromGridY(spacedGridY, (packedPosition >>> 4) & 15) - blockY; // Leaf - Cache packed aquifer positions
+-                        int dz = fromGridZ(spacedGridZ, packedPosition & 15) - blockZ; // Leaf - Cache packed aquifer positions
+-                        int newDistance = dx * dx + dy * dy + dz * dz;
+-                        if (distanceSqr1 >= newDistance) {
+-                            closestIndex4 = closestIndex3;
+-                            closestIndex3 = closestIndex2;
+-                            closestIndex2 = closestIndex1;
+-                            closestIndex1 = index;
+-                            distanceSqr4 = distanceSqr3;
+-                            distanceSqr3 = distanceSqr2;
+-                            distanceSqr2 = distanceSqr1;
+-                            distanceSqr1 = newDistance;
+-                        } else if (distanceSqr2 >= newDistance) {
+-                            closestIndex4 = closestIndex3;
+-                            closestIndex3 = closestIndex2;
+-                            closestIndex2 = index;
+-                            distanceSqr4 = distanceSqr3;
+-                            distanceSqr3 = distanceSqr2;
+-                            distanceSqr2 = newDistance;
+-                        } else if (distanceSqr3 >= newDistance) {
+-                            closestIndex4 = closestIndex3;
+-                            closestIndex3 = index;
+-                            distanceSqr4 = distanceSqr3;
+-                            distanceSqr3 = newDistance;
+-                        } else if (distanceSqr4 >= newDistance) {
+-                            closestIndex4 = index;
+-                            distanceSqr4 = newDistance;
+-                        }
+-                    }
+-                }
+-            }
++            // Leaf start - Select nearest aquifers with fixed comparisons
++            final int xAnchor = gridX(blockX + SAMPLE_OFFSET_X);
++            final int yAnchor = gridY(blockY + SAMPLE_OFFSET_Y) - 1;
++            final int zAnchor = gridZ(blockZ + SAMPLE_OFFSET_Z);
++            final long[] nearest = this.nearbyAquiferDistances;
++            this.findClosestAquifers(blockX, blockY, blockZ, xAnchor, yAnchor, zAnchor, nearest);
++            final int distanceSqr1 = (int)(nearest[0] >> 4);
++            final int distanceSqr2 = (int)(nearest[1] >> 4);
++            final int distanceSqr3 = (int)(nearest[2] >> 4);
++            final int distanceSqr4 = (int)(nearest[3] >> 4);
++            final int closestIndex1 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[0]);
++            final int closestIndex2 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[1]);
++            final int closestIndex3 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[2]);
++            final int closestIndex4 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[3]);
++            // Leaf end - Select nearest aquifers with fixed comparisons
+ 
+             Aquifer.FluidStatus closestStatus1 = this.getAquiferStatus(closestIndex1);
+             double similarity12 = similarity(distanceSqr1, distanceSqr2);
+@@ -345,6 +303,74 @@ public interface Aquifer {
+             }
+         }
+ 
++        // Leaf start - Select nearest aquifers with fixed comparisons
++        private void findClosestAquifers(final int blockX, final int blockY, final int blockZ,
++                                         final int xAnchor, final int yAnchor, final int zAnchor, final long[] nearest) {
++            for (int x = 0; x < 2; ++x) {
++                for (int y = 0; y < 3; ++y) {
++                    for (int z = 0; z < 2; ++z) {
++                        final int gridX = xAnchor + x;
++                        final int gridY = yAnchor + y;
++                        final int gridZ = zAnchor + z;
++                        final int index = this.getIndex(gridX, gridY, gridZ);
++                        short packed = this.aquiferPositionCache[index];
++                        if (packed == -1) {
++                            final RandomSource random = this.positionalRandomFactory.at(gridX, gridY, gridZ);
++                            packed = (short)((random.nextInt(10) << 8) | (random.nextInt(9) << 4) | random.nextInt(10));
++                            this.aquiferPositionCache[index] = packed;
++                        }
++
++                        final int dx = fromGridX(gridX, (packed >>> 8) & 15) - blockX;
++                        final int dy = fromGridY(gridY, (packed >>> 4) & 15) - blockY;
++                        final int dz = fromGridZ(gridZ, packed & 15) - blockZ;
++                        // Vanilla lets later candidates win ties. Sort ties by the reverse of the original traversal order.
++                        final int tieOrder = 11 - (x * 6 + y * 2 + z);
++                        nearest[y * 4 + x * 2 + z] = ((long)(dx * dx + dy * dy + dz * dz) << 4) | tieOrder;
++                    }
++                }
++            }
++
++            // Sort each layer with a fixed comparison sequence, then keep the four lowest values across layers.
++            sortFourCandidates(nearest, 0);
++            sortFourCandidates(nearest, 4);
++            sortFourCandidates(nearest, 8);
++            mergeClosestFour(nearest, 4);
++            mergeClosestFour(nearest, 8);
++        }
++
++        private int indexFromCandidate(final int xAnchor, final int yAnchor, final int zAnchor, final long candidate) {
++            final int order = 11 - (int)(candidate & 15L);
++            return this.getIndex(xAnchor + order / 6, yAnchor + order % 6 / 2, zAnchor + (order & 1));
++        }
++
++        private static void sortFourCandidates(final long[] candidates, final int offset) {
++            compareAquiferCandidates(candidates, offset, offset + 1);
++            compareAquiferCandidates(candidates, offset + 2, offset + 3);
++            compareAquiferCandidates(candidates, offset, offset + 2);
++            compareAquiferCandidates(candidates, offset + 1, offset + 3);
++            compareAquiferCandidates(candidates, offset + 1, offset + 2);
++        }
++
++        private static void mergeClosestFour(final long[] candidates, final int offset) {
++            // Pair ascending and descending inputs to retain the lower half of their bitonic merge.
++            candidates[0] = Math.min(candidates[0], candidates[offset + 3]);
++            candidates[1] = Math.min(candidates[1], candidates[offset + 2]);
++            candidates[2] = Math.min(candidates[2], candidates[offset + 1]);
++            candidates[3] = Math.min(candidates[3], candidates[offset]);
++            compareAquiferCandidates(candidates, 0, 2);
++            compareAquiferCandidates(candidates, 1, 3);
++            compareAquiferCandidates(candidates, 0, 1);
++            compareAquiferCandidates(candidates, 2, 3);
++        }
++
++        private static void compareAquiferCandidates(final long[] candidates, final int first, final int second) {
++            final long left = candidates[first];
++            final long right = candidates[second];
++            candidates[first] = Math.min(left, right);
++            candidates[second] = Math.max(left, right);
++        }
++        // Leaf end - Select nearest aquifers with fixed comparisons
++
+         @Override
+         public boolean shouldScheduleFluidUpdate() {
+             return this.shouldScheduleFluidUpdate;
