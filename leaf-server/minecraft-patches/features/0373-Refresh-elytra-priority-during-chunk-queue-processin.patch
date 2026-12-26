@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 26 Dec 2026 08:55:00 +0000
+Subject: [PATCH] Refresh elytra priority during chunk queue processing
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index bd6e9a5eec2986013886fe37e48830c90a3a1fd6..9f3f5c6538eb460ca960d1d1a9837aac9c464e82 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -631,6 +631,21 @@ public final class RegionizedPlayerChunkLoader {
+             return 0;
+         }
+ 
++        private void refreshFlightPriority() {
++            final int offset = this.nextFlightOffset(this.lastChunkX, this.lastChunkZ, this.lastSendDistance);
++            final int flightX = offset >> 16;
++            final int flightZ = (short)offset;
++            if (this.flightTargetX != flightX || this.flightTargetZ != flightZ) {
++                this.flightTargetX = flightX;
++                this.flightTargetZ = flightZ;
++                this.loadQueue.reorder();
++                this.genQueue.reorder();
++                this.sendQueue.reorder();
++                this.waitingLoadVersion = Long.MIN_VALUE;
++                this.waitingFullVersion = Long.MIN_VALUE;
++            }
++        }
++
+         private static int flightOffset(final double xInChunk, final double zInChunk, final double movementX, final double movementZ,
+                                         final boolean discrete) {
+             final double crossX = stepsToFlightBorder(xInChunk, movementX, discrete);
+@@ -956,6 +971,8 @@ public final class RegionizedPlayerChunkLoader {
+             if (this.removed) {
+                 throw new IllegalStateException("Ticking removed player chunk loader");
+             }
++            // Same-chunk movement can arrive several times between admission passes.
++            this.refreshFlightPriority();
+             this.deferredAdmission = false;
+             // update rate limits
+             final double loadRate = this.getMaxChunkLoadRate();
+@@ -1399,9 +1416,6 @@ public final class RegionizedPlayerChunkLoader {
+ 
+             final int prevChunkX = this.lastChunkX;
+             final int prevChunkZ = this.lastChunkZ;
+-            final int flightOffset = this.nextFlightOffset(currentChunkX, currentChunkZ, sendViewDistance);
+-            final int flightX = flightOffset >> 16;
+-            final int flightZ = (short)flightOffset;
+ 
+             if (
+                 // has view distance stayed the same?
+@@ -1416,15 +1430,6 @@ public final class RegionizedPlayerChunkLoader {
+                     // can we still generate chunks?
+                     && this.canGenerateChunks == canGenerateChunks
+             ) {
+-                if (this.flightTargetX != flightX || this.flightTargetZ != flightZ) {
+-                    this.flightTargetX = flightX;
+-                    this.flightTargetZ = flightZ;
+-                    this.loadQueue.reorder();
+-                    this.genQueue.reorder();
+-                    this.sendQueue.reorder();
+-                    this.waitingLoadVersion = Long.MIN_VALUE;
+-                    this.waitingFullVersion = Long.MIN_VALUE;
+-                }
+                 return;
+             }
+ 
+@@ -1457,8 +1462,9 @@ public final class RegionizedPlayerChunkLoader {
+ 
+             this.lastChunkX = currentChunkX;
+             this.lastChunkZ = currentChunkZ;
+-            this.flightTargetX = flightX;
+-            this.flightTargetZ = flightZ;
++            final int flightOffset = this.nextFlightOffset(currentChunkX, currentChunkZ, sendViewDistance);
++            this.flightTargetX = flightOffset >> 16;
++            this.flightTargetZ = (short)flightOffset;
+             this.lastSendDistance = sendViewDistance;
+             this.lastLoadDistance = loadViewDistance;
+             this.lastTickDistance = tickViewDistance;
