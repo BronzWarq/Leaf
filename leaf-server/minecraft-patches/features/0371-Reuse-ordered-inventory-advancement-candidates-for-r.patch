@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Fri, 25 Dec 2026 23:24:05 +0000
+Subject: [PATCH] Reuse ordered inventory advancement candidates for repeated
+ item updates
+
+
+diff --git a/net/minecraft/advancements/triggers/InventoryChangeTrigger.java b/net/minecraft/advancements/triggers/InventoryChangeTrigger.java
+index b3dd483db1cc535cfd11b1a7c48ee2cfef6d3f3f..ee18649debd8a057bd159550b6982a6487f56b1d 100644
+--- a/net/minecraft/advancements/triggers/InventoryChangeTrigger.java
++++ b/net/minecraft/advancements/triggers/InventoryChangeTrigger.java
+@@ -3,7 +3,9 @@ package net.minecraft.advancements.triggers;
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
++import java.util.ArrayList;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Optional;
+ import java.util.stream.Stream;
+ import net.minecraft.advancements.predicates.DataComponentMatchers;
+@@ -11,11 +13,14 @@ import net.minecraft.advancements.predicates.ItemPredicate;
+ import net.minecraft.advancements.predicates.MinMaxBounds;
+ import net.minecraft.core.Holder;
+ import net.minecraft.core.HolderSet;
++import net.minecraft.server.PlayerAdvancements;
+ import net.minecraft.server.level.ServerPlayer;
+ import net.minecraft.world.entity.player.Inventory;
++import net.minecraft.world.item.Item;
+ import net.minecraft.world.item.ItemStack;
+ import net.minecraft.world.level.ItemLike;
+ import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
++import org.jspecify.annotations.Nullable;
+ 
+ public class InventoryChangeTrigger extends SimpleCriterionTrigger<InventoryChangeTrigger.TriggerInstance> {
+     @Override
+@@ -24,45 +29,64 @@ public class InventoryChangeTrigger extends SimpleCriterionTrigger<InventoryChan
+     }
+ 
+     public void trigger(final ServerPlayer player, final Inventory inventory, final ItemStack changedItem) {
+-        // Leaf start - skip slot scan when nobody has a pending InventoryChangeTrigger listener
+-        java.util.Map<net.minecraft.server.PlayerAdvancements.TriggerInstanceKey, InventoryChangeTrigger.TriggerInstance> listeners = player.getAdvancements().getTriggerMapForType(this);
+-        if (listeners == null || listeners.isEmpty()) {
++        // Leaf start - Reuse the ordered candidates for repeated changes to the same item type
++        final ListenerSelection selection = player.getAdvancements().leaf$getInventoryChangeListeners(this, changedItem);
++        if (selection.listeners().isEmpty()) {
+             return;
+         }
+-        // Leaf end - skip slot scan when nobody has a pending InventoryChangeTrigger listener
+ 
+         int slotsFull = 0;
+         int slotsEmpty = 0;
+         int slotsOccupied = 0;
+ 
+-        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+-            ItemStack itemStack = inventory.getItem(slot);
+-            if (itemStack.isEmpty()) {
+-                slotsEmpty++;
+-            } else {
+-                slotsOccupied++;
+-                if (itemStack.getCount() >= itemStack.getMaxStackSize()) {
+-                    slotsFull++;
++        if (selection.checkSlots()) {
++            for (int slot = 0, size = inventory.getContainerSize(); slot < size; slot++) {
++                ItemStack itemStack = inventory.getItem(slot);
++                if (itemStack.isEmpty()) {
++                    slotsEmpty++;
++                } else {
++                    slotsOccupied++;
++                    if (itemStack.getCount() >= itemStack.getMaxStackSize()) {
++                        slotsFull++;
++                    }
+                 }
+             }
+         }
+ 
+-        this.trigger(player, inventory, changedItem, slotsFull, slotsEmpty, slotsOccupied, listeners);  // Leaf - skip slot scan when nobody has a pending InventoryChangeTrigger listener
++        final int full = slotsFull;
++        final int empty = slotsEmpty;
++        final int occupied = slotsOccupied;
++        this.triggerListeners(player, criterion -> criterion.matches(inventory, changedItem, full, empty, occupied), selection.listeners());
+     }
+ 
+-    private void trigger(
+-        final ServerPlayer player, final Inventory inventory, final ItemStack changedItem, final int slotsFull, final int slotsEmpty, final int slotsOccupied
+-    ) {
+-        this.trigger(player, t -> t.matches(inventory, changedItem, slotsFull, slotsEmpty, slotsOccupied));
+-    }
+-
+-    // Leaf start - skip slot scan when nobody has a pending InventoryChangeTrigger listener
+-    private void trigger(
+-        final ServerPlayer player, final Inventory inventory, final ItemStack changedItem, final int slotsFull, final int slotsEmpty, final int slotsOccupied, final java.util.Map<net.minecraft.server.PlayerAdvancements.TriggerInstanceKey, InventoryChangeTrigger.TriggerInstance> listeners
+-    ) {
+-        this.trigger(player, t -> t.matches(inventory, changedItem, slotsFull, slotsEmpty, slotsOccupied), listeners);
++    public record ListenerSelection(@Nullable Holder<Item> item,
++                                    List<Map.Entry<PlayerAdvancements.TriggerInstanceKey, TriggerInstance>> listeners,
++                                    boolean checkSlots) {
++        public static ListenerSelection select(final @Nullable Holder<Item> item,
++                                               final @Nullable Map<PlayerAdvancements.TriggerInstanceKey, TriggerInstance> listeners) {
++            if (listeners == null || listeners.isEmpty()) {
++                return new ListenerSelection(item, List.of(), false);
++            }
++            final var matches = new ArrayList<Map.Entry<PlayerAdvancements.TriggerInstanceKey, TriggerInstance>>();
++            boolean checkSlots = false;
++            for (final var entry : listeners.entrySet()) {
++                final TriggerInstance criterion = entry.getValue();
++                final List<ItemPredicate> predicates = criterion.items();
++                if (predicates.size() == 1) {
++                    final HolderSet<Item> accepted = predicates.getFirst().items().orElse(null);
++                    // Bound tags may change. Leave those, multi-item tests and components to the normal matcher.
++                    if (item == null || (accepted instanceof HolderSet.Direct<?> && !accepted.contains(item))) {
++                        continue;
++                    }
++                }
++                matches.add(Map.entry(entry.getKey(), criterion));
++                final TriggerInstance.Slots slots = criterion.slots();
++                checkSlots |= !slots.full().isAny() || !slots.empty().isAny() || !slots.occupied().isAny();
++            }
++            return new ListenerSelection(item, List.copyOf(matches), checkSlots);
++        }
+     }
+-    // Leaf end - skip slot scan when nobody has a pending InventoryChangeTrigger listener
++    // Leaf end - Reuse the ordered candidates for repeated changes to the same item type
+ 
+     public record TriggerInstance(
+         @Override Optional<Holder<LootItemCondition>> player, InventoryChangeTrigger.TriggerInstance.Slots slots, List<ItemPredicate> items
+diff --git a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+index 2ede5c48f4b58704667054ce910d927dacfd3687..cec6e953bece426918adfc2daad262f2e7ce8f47 100644
+--- a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
++++ b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+@@ -24,30 +24,34 @@ public abstract class SimpleCriterionTrigger<T extends SimpleCriterionTrigger.Si
+         this.trigger(player, matcher, listenersForType);
+     }
+     protected void trigger(final ServerPlayer player, final Predicate<T> matcher, final @org.jspecify.annotations.Nullable Map<PlayerAdvancements.TriggerInstanceKey, T> listenersForType) {
+-        PlayerAdvancements advancements = player.getAdvancements();
+-        // Leaf end - skip slot scan when nobody has a pending InventoryChangeTrigger listener
+         if (listenersForType != null && !listenersForType.isEmpty()) {
+-            LootContext playerContext = null; // EntityPredicate.createContext(player, player); // Paper - Perf: lazily create LootContext for criterions
+-            List<PlayerAdvancements.TriggerInstanceKey> matchedConditions = null;
+-
+-            for (Entry<PlayerAdvancements.TriggerInstanceKey, T> entry : listenersForType.entrySet()) {
+-                T value = entry.getValue();
+-                if (matcher.test(value)) {
+-                    Optional<Holder<LootItemCondition>> predicate = value.player();
+-                    if (!predicate.isPresent() || predicate.get().value().test(playerContext = (playerContext == null ? EntityPredicate.createContext(player, player) : playerContext))) { // Paper - Perf: lazily create LootContext for criterions
+-                        if (matchedConditions == null) {
+-                            matchedConditions = new ArrayList<>();
+-                        }
+-
+-                        matchedConditions.add(entry.getKey());
++            this.triggerListeners(player, matcher, listenersForType.entrySet());
++        }
++    }
++
++    protected void triggerListeners(final ServerPlayer player, final Predicate<T> matcher, final Iterable<Entry<PlayerAdvancements.TriggerInstanceKey, T>> listeners) {
++        // Leaf end - skip slot scan when nobody has a pending InventoryChangeTrigger listener
++        PlayerAdvancements advancements = player.getAdvancements();
++        LootContext playerContext = null; // EntityPredicate.createContext(player, player); // Paper - Perf: lazily create LootContext for criterions
++        List<PlayerAdvancements.TriggerInstanceKey> matchedConditions = null;
++
++        for (Entry<PlayerAdvancements.TriggerInstanceKey, T> entry : listeners) {
++            T value = entry.getValue();
++            if (matcher.test(value)) {
++                Optional<Holder<LootItemCondition>> predicate = value.player();
++                if (!predicate.isPresent() || predicate.get().value().test(playerContext = (playerContext == null ? EntityPredicate.createContext(player, player) : playerContext))) { // Paper - Perf: lazily create LootContext for criterions
++                    if (matchedConditions == null) {
++                        matchedConditions = new ArrayList<>();
+                     }
++
++                    matchedConditions.add(entry.getKey());
+                 }
+             }
++        }
+ 
+-            if (matchedConditions != null) {
+-                for (PlayerAdvancements.TriggerInstanceKey criterion : matchedConditions) {
+-                    advancements.award(criterion.advancement(), criterion.criterion());
+-                }
++        if (matchedConditions != null) {
++            for (PlayerAdvancements.TriggerInstanceKey criterion : matchedConditions) {
++                advancements.award(criterion.advancement(), criterion.criterion());
+             }
+         }
+     }
+diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
+index 90125eac5a8f659794bbd38b22584f68a27424e1..210108c5a49db12d8925108174d65a5476e4f711 100644
+--- a/net/minecraft/server/PlayerAdvancements.java
++++ b/net/minecraft/server/PlayerAdvancements.java
+@@ -31,8 +31,12 @@ import net.minecraft.advancements.AdvancementProgress;
+ import net.minecraft.advancements.AdvancementTree;
+ import net.minecraft.advancements.CriterionProgress;
+ import net.minecraft.advancements.CriterionTriggerInstance;
++import net.minecraft.advancements.triggers.CriteriaTriggers;
+ import net.minecraft.advancements.triggers.Criterion;
+ import net.minecraft.advancements.triggers.CriterionTrigger;
++import net.minecraft.advancements.triggers.InventoryChangeTrigger;
++import net.minecraft.advancements.triggers.InventoryChangeTrigger.ListenerSelection;
++import net.minecraft.core.Holder;
+ import net.minecraft.network.protocol.game.ClientboundSelectAdvancementsTabPacket;
+ import net.minecraft.network.protocol.game.ClientboundUpdateAdvancementsPacket;
+ import net.minecraft.resources.Identifier;
+@@ -42,6 +46,8 @@ import net.minecraft.server.players.PlayerList;
+ import net.minecraft.util.FileUtil;
+ import net.minecraft.util.StrictJsonParser;
+ import net.minecraft.util.datafix.DataFixTypes;
++import net.minecraft.world.item.Item;
++import net.minecraft.world.item.ItemStack;
+ import net.minecraft.world.level.gamerules.GameRules;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+@@ -63,6 +69,8 @@ public class PlayerAdvancements {
+     private boolean isFirstPacket = true;
+     private final Codec<PlayerAdvancements.Data> codec;
+     private final Map<CriterionTrigger<?>, Map<PlayerAdvancements.TriggerInstanceKey, ? extends CriterionTriggerInstance>> activeTriggers = new it.unimi.dsi.fastutil.objects.Reference2ReferenceOpenHashMap<>(); // Leaf - Replace criterion map with optimized collection
++    private @Nullable ListenerSelection inventoryChangeListeners; // Leaf - Cache the ordered inventory criteria for the last changed item type
++    private boolean inventoryListenerMapExposed; // Leaf - A caller holding the mutable map can bypass the registration methods
+ 
+     public PlayerAdvancements(
+         final DataFixer dataFixer, final PlayerList playerList, final ServerAdvancementManager manager, final Path playerSavePath, final ServerPlayer player
+@@ -82,6 +90,8 @@ public class PlayerAdvancements {
+ 
+     public void clearTriggers() {
+         this.activeTriggers.clear();
++        this.inventoryChangeListeners = null; // Leaf - Reuse inventory criteria
++        this.inventoryListenerMapExposed = false; // Leaf - Reuse inventory criteria
+     }
+ 
+     public void reload(final ServerAdvancementManager manager) {
+@@ -348,16 +358,45 @@ public class PlayerAdvancements {
+ 
+     private <T extends CriterionTriggerInstance> void addListener(final Criterion<T> typeAndInstance, final PlayerAdvancements.TriggerInstanceKey criterion) {
+         this.getOrCreateTriggerMapForType(typeAndInstance.trigger()).put(criterion, typeAndInstance.triggerInstance());
++        if (typeAndInstance.trigger() == CriteriaTriggers.INVENTORY_CHANGED) { // Leaf - Reuse inventory criteria
++            this.inventoryChangeListeners = null;
++        }
+     }
+ 
+     public <T extends CriterionTriggerInstance> @Nullable Map<PlayerAdvancements.TriggerInstanceKey, T> getTriggerMapForType(final CriterionTrigger<T> type) {
++        // Leaf start - Reuse inventory criteria
++        final Map<PlayerAdvancements.TriggerInstanceKey, T> map = this.getActiveTriggerMap(type);
++        if (type == CriteriaTriggers.INVENTORY_CHANGED && map != null) {
++            this.inventoryListenerMapExposed = true;
++            this.inventoryChangeListeners = null;
++        }
++        return map;
++    }
++
++    public ListenerSelection leaf$getInventoryChangeListeners(final InventoryChangeTrigger trigger, final ItemStack stack) {
++        final @Nullable Holder<Item> item = stack.isEmpty() ? null : stack.typeHolder();
++        if (trigger != CriteriaTriggers.INVENTORY_CHANGED || this.inventoryListenerMapExposed) {
++            return ListenerSelection.select(item, this.getActiveTriggerMap(trigger));
++        }
++        final ListenerSelection cached = this.inventoryChangeListeners;
++        if (cached != null && cached.item() == item) {
++            return cached;
++        }
++        return this.inventoryChangeListeners = ListenerSelection.select(item, this.getActiveTriggerMap(trigger));
++    }
++
++    private <T extends CriterionTriggerInstance> @Nullable Map<PlayerAdvancements.TriggerInstanceKey, T> getActiveTriggerMap(final CriterionTrigger<T> type) {
++        // Leaf end - Reuse inventory criteria
+         return (Map<PlayerAdvancements.TriggerInstanceKey, T>)this.activeTriggers.get(type);
+     }
+ 
+     private <T extends CriterionTriggerInstance> void removeListener(final CriterionTrigger<T> type, final PlayerAdvancements.TriggerInstanceKey criterion) {
+-        Map<PlayerAdvancements.TriggerInstanceKey, T> map = this.getTriggerMapForType(type);
++        Map<PlayerAdvancements.TriggerInstanceKey, T> map = this.getActiveTriggerMap(type); // Leaf - Reuse inventory criteria
+         if (map != null) {
+             map.remove(criterion);
++            if (type == CriteriaTriggers.INVENTORY_CHANGED) { // Leaf - Reuse inventory criteria
++                this.inventoryChangeListeners = null;
++            }
+             if (map.isEmpty()) {
+                 this.activeTriggers.remove(type);
+             }
