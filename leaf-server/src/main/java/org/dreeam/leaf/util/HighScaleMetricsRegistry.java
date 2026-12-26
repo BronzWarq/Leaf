@@ -24,6 +24,7 @@ public final class HighScaleMetricsRegistry {
     private static final LongAdder chunkQueueDeferredPlayerTicks = new LongAdder();
     private static final AtomicInteger chunkQueueDeferredPlayersPeak = new AtomicInteger();
     private static final LongAdder chunkAdmissionBlocked = new LongAdder();
+    private static final LongAdder chunkAdmissionSharedLoadsBehindHead = new LongAdder();
     private static final AtomicInteger chunkAdmissionLoadPeak = new AtomicInteger();
     private static final AtomicInteger chunkAdmissionGenerationPeak = new AtomicInteger();
     private static final LongAdder lightBatches = new LongAdder();
@@ -99,9 +100,10 @@ public final class HighScaleMetricsRegistry {
         }
     }
 
-    public static void recordChunkAdmission(final int loadPeak, final int generationPeak, final int blocked) {
+    public static void recordChunkAdmission(final int loadPeak, final int generationPeak, final int blocked, final int sharedLoadsBehindHead) {
         if (HighScaleMetrics.enabled) {
             chunkAdmissionBlocked.add(blocked);
+            chunkAdmissionSharedLoadsBehindHead.add(sharedLoadsBehindHead);
             updatePeak(chunkAdmissionLoadPeak, loadPeak);
             updatePeak(chunkAdmissionGenerationPeak, generationPeak);
         }
@@ -219,6 +221,7 @@ public final class HighScaleMetricsRegistry {
             chunkQueueDeferredPlayerTicks.sum(),
             chunkQueueDeferredPlayersPeak.get(),
             chunkAdmissionBlocked.sum(),
+            chunkAdmissionSharedLoadsBehindHead.sum(),
             chunkAdmissionLoadPeak.get(),
             chunkAdmissionGenerationPeak.get(),
             lightBatches.sum(),
@@ -263,6 +266,7 @@ public final class HighScaleMetricsRegistry {
         chunkQueueDeferredPlayerTicks.reset();
         chunkQueueDeferredPlayersPeak.set(0);
         chunkAdmissionBlocked.reset();
+        chunkAdmissionSharedLoadsBehindHead.reset();
         chunkAdmissionLoadPeak.set(0);
         chunkAdmissionGenerationPeak.set(0);
         lightBatches.reset();
@@ -310,6 +314,7 @@ public final class HighScaleMetricsRegistry {
         long chunkQueueDeferredPlayerTicks,
         int chunkQueueDeferredPlayersPeak,
         long chunkAdmissionBlocked,
+        long chunkAdmissionSharedLoadsBehindHead,
         int chunkAdmissionLoadPeak,
         int chunkAdmissionGenerationPeak,
         long lightBatches,

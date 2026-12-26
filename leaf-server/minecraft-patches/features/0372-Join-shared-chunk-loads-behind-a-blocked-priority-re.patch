@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 26 Dec 2026 08:50:27 +0000
+Subject: [PATCH] Join shared chunk loads behind a blocked priority request
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 832c05ff23b2c78bc6aa687725b0c2f703c65c33..bd6e9a5eec2986013886fe37e48830c90a3a1fd6 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -333,6 +333,7 @@ public final class RegionizedPlayerChunkLoader {
+         private int loadPeak;
+         private int generationPeak;
+         private int blocked;
++        private int sharedLoadsBehindBlockedHead;
+ 
+         private WorldChunkRequests(final int limit) {
+             this.limit = limit;
+@@ -402,10 +403,11 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private void finishTick() {
+-            org.dreeam.leaf.util.HighScaleMetricsRegistry.recordChunkAdmission(this.loadPeak, this.generationPeak, this.blocked);
++            org.dreeam.leaf.util.HighScaleMetricsRegistry.recordChunkAdmission(this.loadPeak, this.generationPeak, this.blocked, this.sharedLoadsBehindBlockedHead);
+             this.loadPeak = this.loading.size();
+             this.generationPeak = this.generating.size();
+             this.blocked = 0;
++            this.sharedLoadsBehindBlockedHead = 0;
+             this.previouslyRequestedLanes = this.requestedLanes;
+             this.requestedLanes = 0;
+         }
+@@ -464,6 +466,7 @@ public final class RegionizedPlayerChunkLoader {
+         private static final int SEND_QUEUE_LOOKAHEAD = 8; // Leaf - Let ready chunks pass unfinished neighbours
+         private static final int CAPPED_ADMISSIONS_PER_PHASE = 8; // Leaf - Share world admission slots among players
+         private static final int CAPPED_COMPLETION_CHECKS_PER_PHASE = 16; // Leaf - Bound out-of-order completion checks
++        private static final int LOAD_ADMISSION_LOOKAHEAD = 8; // Leaf - Join shared loads behind a blocked request
+         private static final int GENERATION_ADMISSION_LOOKAHEAD = 8; // Leaf - Check the other lane behind a blocked request
+ 
+         private static final AtomicLong ID_GENERATOR = new AtomicLong();
+@@ -672,6 +675,7 @@ public final class RegionizedPlayerChunkLoader {
+         private boolean deferredAdmission;
+         private final LongPriorityQueue loadingQueue;
+         private final FlightChunkQueue loadQueue = new FlightChunkQueue(this.flightAdmissionOrder);
++        private long[] deferredLoadAdmissions; // Leaf - Join shared loads behind a blocked request
+         // Leaf end - Prefer the next elytra chunk and the neighbours required to send it
+ 
+         private volatile boolean removed;
+@@ -1004,12 +1008,19 @@ public final class RegionizedPlayerChunkLoader {
+             final int maxLoadsThisTick = (int)this.chunkLoadTicketLimiter.takeAllocation(maxLoads);
+             if (maxLoadsThisTick > 0) {
+                 final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
+-                for (int i = 0; i < maxLoadsThisTick; ++i) {
++                int deferredLoads = 0;
++                for (int admitted = 0; admitted < maxLoadsThisTick && !this.loadQueue.isEmpty();) {
+                     final long chunk = this.loadQueue.firstLong();
+                     if (this.worldRequests != null && !this.worldRequests.beginLoad(chunk)) {
+                         this.deferredAdmission = true;
+-                        this.waitingLoadVersion = this.worldRequests.loadAdmissionVersion;
+-                        break;
++                        if (deferredLoads == LOAD_ADMISSION_LOOKAHEAD) {
++                            break;
++                        }
++                        if (this.deferredLoadAdmissions == null) {
++                            this.deferredLoadAdmissions = new long[LOAD_ADMISSION_LOOKAHEAD];
++                        }
++                        this.deferredLoadAdmissions[deferredLoads++] = this.loadQueue.dequeueLong();
++                        continue;
+                     }
+                     this.loadQueue.dequeueLong();
+                     final byte prev = this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_LOADING);
+@@ -1023,6 +1034,17 @@ public final class RegionizedPlayerChunkLoader {
+                     );
+                     chunks.add(chunk);
+                     this.loadingQueue.enqueue(chunk);
++                    if (deferredLoads != 0) {
++                        ++this.worldRequests.sharedLoadsBehindBlockedHead;
++                    }
++                    ++admitted;
++                }
++                // Restore deferred requests before ticket propagation can re-enter the loader.
++                for (int i = 0; i < deferredLoads; ++i) {
++                    this.loadQueue.enqueue(this.deferredLoadAdmissions[i]);
++                }
++                if (deferredLoads != 0 && chunks.size() < maxLoadsThisTick) {
++                    this.waitingLoadVersion = this.worldRequests.loadAdmissionVersion;
+                 }
+                 this.chunkLoadTicketLimiter.returnUnused(maxLoadsThisTick - chunks.size());
+ 
+@@ -1290,7 +1312,12 @@ public final class RegionizedPlayerChunkLoader {
+             // The loaded ticket alone does not start the load. The generation ticket does.
+             for (int i = 0; i < chunks.size(); ++i) {
+                 final long chunk = chunks.getLong(i);
+-                scheduler.scheduleChunkLoad(CoordinateUtils.getChunkX(chunk), CoordinateUtils.getChunkZ(chunk), ChunkStatus.EMPTY, false, Priority.NORMAL, null);
++                final int chunkX = CoordinateUtils.getChunkX(chunk);
++                final int chunkZ = CoordinateUtils.getChunkZ(chunk);
++                // This player's loaded ticket has propagated. Another player's load may already be complete.
++                if (((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ) == null) {
++                    scheduler.scheduleChunkLoad(chunkX, chunkZ, ChunkStatus.EMPTY, false, Priority.NORMAL, null);
++                }
+                 if (this.removed) {
+                     return false;
+                 }
