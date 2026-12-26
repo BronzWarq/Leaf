@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 26 Dec 2026 13:37:59 +0000
+Subject: [PATCH] Defer allocation of blocked player chunk load batches
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 9f3f5c6538eb460ca960d1d1a9837aac9c464e82..64fad48867f5191adcdb0b6ca0158b7d7cccdb98 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -1024,9 +1024,10 @@ public final class RegionizedPlayerChunkLoader {
+             final long maxLoads = waitingForLoad ? 0L : Math.max(0L, Math.min(admissionLimit, Math.min(this.loadQueue.size(), this.getMaxChunkLoads())));
+             final int maxLoadsThisTick = (int)this.chunkLoadTicketLimiter.takeAllocation(maxLoads);
+             if (maxLoadsThisTick > 0) {
+-                final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
++                LongArrayList chunks = null;
+                 int deferredLoads = 0;
+-                for (int admitted = 0; admitted < maxLoadsThisTick && !this.loadQueue.isEmpty();) {
++                int admitted = 0;
++                for (; admitted < maxLoadsThisTick && !this.loadQueue.isEmpty();) {
+                     final long chunk = this.loadQueue.firstLong();
+                     if (this.worldRequests != null && !this.worldRequests.beginLoad(chunk)) {
+                         this.deferredAdmission = true;
+@@ -1049,6 +1050,9 @@ public final class RegionizedPlayerChunkLoader {
+                             chunk, PLAYER_TICKET, LOADED_TICKET_LEVEL, this.idBoxed
+                         )
+                     );
++                    if (chunks == null) {
++                        chunks = new LongArrayList(maxLoadsThisTick);
++                    }
+                     chunks.add(chunk);
+                     this.loadingQueue.enqueue(chunk);
+                     if (deferredLoads != 0) {
+@@ -1060,12 +1064,12 @@ public final class RegionizedPlayerChunkLoader {
+                 for (int i = 0; i < deferredLoads; ++i) {
+                     this.loadQueue.enqueue(this.deferredLoadAdmissions[i]);
+                 }
+-                if (deferredLoads != 0 && chunks.size() < maxLoadsThisTick) {
++                if (deferredLoads != 0 && admitted < maxLoadsThisTick) {
+                     this.waitingLoadVersion = this.worldRequests.loadAdmissionVersion;
+                 }
+-                this.chunkLoadTicketLimiter.returnUnused(maxLoadsThisTick - chunks.size());
++                this.chunkLoadTicketLimiter.returnUnused(maxLoadsThisTick - admitted);
+ 
+-                if (!chunks.isEmpty() && !this.schedulePlayerLoads(chunks)) {
++                if (chunks != null && !this.schedulePlayerLoads(chunks)) {
+                     return;
+                 }
+             }

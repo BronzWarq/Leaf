@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 26 Dec 2026 13:37:59 +0000
+Subject: [PATCH] Reduce the load factor of pooled nearby player indexes
+
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+index 17c87a0f4dfadcce4e515db6868e859504454415..c3dba56f7f4a0c22aaabdf186c1b6b96556a8daa 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+@@ -52,7 +52,7 @@ public final class ReferenceList<E> implements Iterable<E> {
+ 
+         private static final class PooledIndex<E> extends Reference2IntOpenHashMap<E> {
+             private PooledIndex() {
+-                super(2, 0.8f);
++                super(2, 0.6f);
+                 this.defaultReturnValue(Integer.MIN_VALUE);
+             }
+ 
