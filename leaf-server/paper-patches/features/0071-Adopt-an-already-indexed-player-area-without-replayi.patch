@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 26 Dec 2026 10:09:58 +0000
+Subject: [PATCH] Adopt an already indexed player area without replaying
+ callbacks
+
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/misc/SingleUserAreaMap.java b/src/main/java/ca/spottedleaf/moonrise/common/misc/SingleUserAreaMap.java
+index 8e424b48c06e90893f0f2fde7c35410bd8271469..17975cf9edf6317e228a782d19ce9614a4789f77 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/misc/SingleUserAreaMap.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/misc/SingleUserAreaMap.java
+@@ -29,6 +29,17 @@ public abstract class SingleUserAreaMap<T> {
+         return this.distance;
+     }
+ 
++    // Leaf start - Share equal player view distances until they diverge
++    protected final void adoptIndexedArea(final SingleUserAreaMap<T> source) {
++        if (this.lastChunkX != NOT_SET || source.lastChunkX == NOT_SET || this.parameter != source.parameter) {
++            throw new IllegalStateException("Expected an uninitialised map for the same indexed user");
++        }
++        this.lastChunkX = source.lastChunkX;
++        this.lastChunkZ = source.lastChunkZ;
++        this.distance = source.distance;
++    }
++    // Leaf end - Share equal player view distances until they diverge
++
+     /* math sign function except 0 returns 1 */
+     protected static int sign(int val) {
+         return 1 | (val >> (Integer.SIZE - 1));

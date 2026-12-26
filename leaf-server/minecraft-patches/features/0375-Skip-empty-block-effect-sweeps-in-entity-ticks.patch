@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 26 Dec 2026 10:09:58 +0000
+Subject: [PATCH] Skip empty block effect sweeps in entity ticks
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index a6306be8220e69594aed015a171c5d683e1a81b9..911f351108d9b4fa8977f347da584b61707588b9 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1991,6 +1991,9 @@ public abstract class Entity
+             LongSet visitedBlocks = this.visitedBlocks;
+ 
+             for (Entity.Movement movement : movements) {
++                if (this.canSkipInsideBlockMovement(movement.from(), movement.to())) {
++                    continue;
++                }
+                 Vec3 pos = movement.from;
+                 Vec3 delta = movement.to().subtract(movement.from());
+                 int maxMovementIterations = 16;
+@@ -2016,6 +2019,43 @@ public abstract class Entity
+         }
+     }
+ 
++    // Leaf start - Avoid sweeping known air in the entity tick
++    private boolean canSkipInsideBlockMovement(final Vec3 from, final Vec3 to) {
++        if (!(this.level instanceof ServerLevel serverLevel) || serverLevel.isDebug()) {
++            return false;
++        }
++        final AABB bounds = this.getBoundingBox();
++        final Vec3 position = this.position();
++        final int chunkX = insideEffectSectionCoordinate(bounds.minX, bounds.maxX, position.x, from.x, to.x);
++        if (chunkX == Integer.MIN_VALUE) {
++            return false;
++        }
++        final int chunkZ = insideEffectSectionCoordinate(bounds.minZ, bounds.maxZ, position.z, from.z, to.z);
++        if (chunkZ == Integer.MIN_VALUE) {
++            return false;
++        }
++        final int sectionY = insideEffectSectionCoordinate(bounds.minY, bounds.maxY, position.y, from.y, to.y);
++        if (sectionY < serverLevel.getMinSectionY() || sectionY > serverLevel.getMaxSectionY()) {
++            return false;
++        }
++        final var chunk = serverLevel.getChunkIfLoaded(chunkX, chunkZ);
++        return chunk != null && chunk.getSection(chunk.getSectionIndexFromSectionY(sectionY)).hasOnlyAir()
++            && !serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS);
++    }
++
++    private static int insideEffectSectionCoordinate(final double min, final double max, final double origin,
++                                                     final double from, final double to) {
++        // The DDA can clamp a swept cross-section one block beyond the nominal box on perpendicular axes.
++        final double sweptMin = min + (Math.min(from, to) - origin) - 1.0;
++        final double sweptMax = max + (Math.max(from, to) - origin) + 1.0;
++        if (!Double.isFinite(sweptMin) || !Double.isFinite(sweptMax)) {
++            return Integer.MIN_VALUE;
++        }
++        final int section = SectionPos.blockToSectionCoord(sweptMin);
++        return section == SectionPos.blockToSectionCoord(sweptMax) ? section : Integer.MIN_VALUE;
++    }
++    // Leaf end - Avoid sweeping known air in the entity tick
++
+     private int checkInsideBlocks(
+         final Vec3 from,
+         final Vec3 to,
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+index 10f76d324fc4b528bcafb70f76a258b10b90f770..9257d6c09e8189341d152009df4159937d0b115c 100644
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -37,6 +37,7 @@ public interface InsideBlockEffectApplier {
+         private final List<Consumer<Entity>>[] beforeEffectsInStep = new List[APPLY_ORDER.length];
+         private final List<Consumer<Entity>>[] afterEffectsInStep = new List[APPLY_ORDER.length];
+         private final it.unimi.dsi.fastutil.objects.ObjectArrayList<Consumer<Entity>> finalEffects = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
++        private boolean pendingStepEffects;
+         private int lastStep = -1;
+ 
+         public StepBasedCollector() {
+@@ -71,6 +72,10 @@ public interface InsideBlockEffectApplier {
+         }
+ 
+         private void flushStep() {
++            if (!this.pendingStepEffects) {
++                return;
++            }
++            this.pendingStepEffects = false;
+             final int len = APPLY_ORDER.length;
+             final List<Consumer<Entity>>[] beforeArr = this.beforeEffectsInStep;
+             final Consumer<Entity>[] effectArr = this.effectsInStep;
+@@ -104,16 +109,19 @@ public interface InsideBlockEffectApplier {
+         @Override
+         public void apply(final InsideBlockEffectType type) {
+             effectsInStep[type.ordinal()] = recorded(type);
++            this.pendingStepEffects = true;
+         }
+ 
+         @Override
+         public void runBefore(final InsideBlockEffectType type, final Consumer<Entity> effect) {
+             beforeEffectsInStep[type.ordinal()].add(effect);
++            this.pendingStepEffects = true;
+         }
+ 
+         @Override
+         public void runAfter(final InsideBlockEffectType type, final Consumer<Entity> effect) {
+             afterEffectsInStep[type.ordinal()].add(effect);
++            this.pendingStepEffects = true;
+         }
+         // Leaf end - optimize checkInsideBlocks calls
+ 

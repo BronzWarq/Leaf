@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sat, 26 Dec 2026 10:09:58 +0000
+Subject: [PATCH] Share nearby player indexes while view distances match
+
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 4ae8710a816087ae156540c5f099355b5255c675..9fda5a54cc58eb3792c23f3795bfdaa2a92bda16 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -49,6 +49,8 @@ public final class NearbyPlayers {
+ 
+     private static final NearbyMapType[] MAP_TYPES = NearbyMapType.values();
+     public static final int TOTAL_MAP_TYPES = MAP_TYPES.length;
++    private static final int TICK_VIEW_INDEX = NearbyMapType.TICK_VIEW_DISTANCE.ordinal();
++    private static final int VIEW_INDEX = NearbyMapType.VIEW_DISTANCE.ordinal();
+ 
+     private static final int GENERAL_AREA_VIEW_DISTANCE = MoonriseConstants.MAX_VIEW_DISTANCE + 1;
+     private static final int GENERAL_SMALL_VIEW_DISTANCE = 10;
+@@ -61,6 +63,7 @@ public final class NearbyPlayers {
+     private final ServerLevel world;
+     private final boolean onDemandGeneralMaps;
+     private final int firstEagerMap;
++    private boolean sharedViewDistance; // Leaf - Share equal player view distances until they diverge
+     private final ReferenceList.IndexPool<ServerPlayer> playerIndexPool = new ReferenceList.IndexPool<>(); // Leaf - Reuse detached nearby-player indexes
+     private final Reference2ReferenceOpenHashMap<ServerPlayer, TrackedPlayer[]> players = new Reference2ReferenceOpenHashMap<>();
+     private final Long2ReferenceOpenHashMap<TrackedChunk> byChunk = new Long2ReferenceOpenHashMap<>();
+@@ -74,7 +77,8 @@ public final class NearbyPlayers {
+     public NearbyPlayers(final ServerLevel world) {
+         this.world = world;
+         this.onDemandGeneralMaps = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.onDemandGeneralNearbyPlayers;
+-        this.firstEagerMap = this.onDemandGeneralMaps ? NearbyMapType.TICK_VIEW_DISTANCE.ordinal() : 0;
++        this.firstEagerMap = this.onDemandGeneralMaps ? TICK_VIEW_INDEX : 0;
++        this.sharedViewDistance = this.onDemandGeneralMaps;
+     }
+ 
+     public void addPlayer(final ServerPlayer player) {
+@@ -86,6 +90,9 @@ public final class NearbyPlayers {
+         final ChunkPos chunk = player.chunkPosition();
+ 
+         for (int i = this.firstEagerMap; i < TOTAL_MAP_TYPES; ++i) {
++            if (i == VIEW_INDEX && this.sharedViewDistance) {
++                continue;
++            }
+             // use 0 for default, will be updated by tickPlayer
+             (newTrackers[i] = new TrackedPlayer(player, MAP_TYPES[i])).add(chunk.x(), chunk.z(), 0);
+         }
+@@ -101,7 +108,9 @@ public final class NearbyPlayers {
+         }
+ 
+         for (int i = this.firstEagerMap; i < players.length; ++i) {
+-            players[i].remove();
++            if (i != VIEW_INDEX || !this.sharedViewDistance) {
++                players[i].remove();
++            }
+         }
+     }
+ 
+@@ -128,11 +137,45 @@ public final class NearbyPlayers {
+             players[NearbyMapType.GENERAL_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_SMALL_VIEW_DISTANCE);
+             players[NearbyMapType.GENERAL_REALLY_SMALL.ordinal()].update(chunk.x(), chunk.z(), GENERAL_REALLY_SMALL_VIEW_DISTANCE);
+         }
+-        players[NearbyMapType.TICK_VIEW_DISTANCE.ordinal()].update(chunk.x(), chunk.z(), PlatformHooks.get().getTickViewDistance(player));
+-        players[NearbyMapType.VIEW_DISTANCE.ordinal()].update(chunk.x(), chunk.z(), PlatformHooks.get().getViewDistance(player));
++        final int tickViewDistance = PlatformHooks.get().getTickViewDistance(player);
++        final int viewDistance = PlatformHooks.get().getViewDistance(player);
++        if (this.sharedViewDistance && tickViewDistance != viewDistance) {
++            this.splitViewDistance();
++        }
++        players[TICK_VIEW_INDEX].update(chunk.x(), chunk.z(), tickViewDistance);
++        if (!this.sharedViewDistance) {
++            players[VIEW_INDEX].update(chunk.x(), chunk.z(), viewDistance);
++        }
+         players[NearbyMapType.SPAWN_RANGE.ordinal()].update(chunk.x(), chunk.z(), ChunkTickConstants.PLAYER_SPAWN_TRACK_RANGE); // Moonrise - chunk tick iteration
+     }
+ 
++    // Leaf start - Share equal player view distances until they diverge
++    private int indexFor(final NearbyMapType type) {
++        return type == NearbyMapType.VIEW_DISTANCE && this.sharedViewDistance ? TICK_VIEW_INDEX : type.ordinal();
++    }
++
++    private void splitViewDistance() {
++        // The existing lists represent both maps, including their iteration order.
++        // The async tracker already sees these same members in its separately published snapshots.
++        for (final TrackedChunk chunk : this.byChunk.values()) {
++            final ReferenceList<ServerPlayer> tickPlayers = chunk.players[TICK_VIEW_INDEX];
++            if (tickPlayers != null) {
++                final ReferenceList<ServerPlayer> viewPlayers = tickPlayers.copy();
++                chunk.players[VIEW_INDEX] = viewPlayers;
++                ++chunk.nonEmptyLists;
++                this.directByChunk[VIEW_INDEX].put(chunk.chunkKey, viewPlayers);
++            }
++        }
++        for (final TrackedPlayer[] trackers : this.players.values()) {
++            final TrackedPlayer tick = trackers[TICK_VIEW_INDEX];
++            final TrackedPlayer view = new TrackedPlayer(tick.getParameter(), NearbyMapType.VIEW_DISTANCE);
++            view.adoptIndexedArea(tick);
++            trackers[VIEW_INDEX] = view;
++        }
++        this.sharedViewDistance = false;
++    }
++    // Leaf end - Share equal player view distances until they diverge
++
+     public TrackedChunk getChunk(final ChunkPos pos) {
+         return this.getChunk(pos.x(), pos.z());
+     }
+@@ -174,7 +217,7 @@ public final class NearbyPlayers {
+         if (type.ordinal() < this.firstEagerMap) {
+             return this.findGeneralPlayers(key, type);
+         }
+-        return this.directByChunk[type.ordinal()].get(key);
++        return this.directByChunk[this.indexFor(type)].get(key);
+     }
+ 
+     private ReferenceList<ServerPlayer> findGeneralPlayers(final long key, final NearbyMapType type) {
+@@ -333,7 +376,7 @@ public final class NearbyPlayers {
+             if (type.ordinal() < this.nearbyPlayers.firstEagerMap) {
+                 return this.nearbyPlayers.findGeneralPlayers(this.chunkKey, type);
+             }
+-            return this.players[type.ordinal()];
++            return this.players[this.nearbyPlayers.indexFor(type)];
+         }
+ 
+         public void addPlayer(final ServerPlayer player, final NearbyMapType type) {
+@@ -341,7 +384,7 @@ public final class NearbyPlayers {
+ 
+             final int idx = type.ordinal();
+             // Leaf start - Multithreaded tracker
+-            if (this.playersTracking != null && type == NearbyMapType.VIEW_DISTANCE) {
++            if (this.playersTracking != null && idx == this.nearbyPlayers.indexFor(NearbyMapType.VIEW_DISTANCE)) {
+                 synchronized (this.playersTracking) {
+                     this.playersTracking.add(player);
+                     ++this.trackingMembershipVersion;
+@@ -368,7 +411,7 @@ public final class NearbyPlayers {
+ 
+             final int idx = type.ordinal();
+             // Leaf start - Multithreaded tracker
+-            if (this.playersTracking != null && type == NearbyMapType.VIEW_DISTANCE) {
++            if (this.playersTracking != null && idx == this.nearbyPlayers.indexFor(NearbyMapType.VIEW_DISTANCE)) {
+                 synchronized (this.playersTracking) {
+                     this.playersTracking.remove(player);
+                     ++this.trackingMembershipVersion;
