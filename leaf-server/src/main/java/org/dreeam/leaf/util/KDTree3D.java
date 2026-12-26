@@ -152,66 +152,35 @@ public final class KDTree3D {
         if (stack.length == 0 || stack[0] == SENTINEL) {
             return Double.POSITIVE_INFINITY;
         }
-        int i = 0, j = 0, curr = 0, right;
+        int cursor = 0;
+        int axis = 0;
+        int pending = 0;
         while (true) {
-            right = nrl[j];
+            final int right = nrl[cursor];
             if (right == SENTINEL) {
-                final double dx = nxl[j] - tx;
-                final double dy = nyl[j] - ty;
-                final double dz = nzl[j] - tz;
+                final double dx = nxl[cursor] - tx;
+                final double dy = nyl[cursor] - ty;
+                final double dz = nzl[cursor] - tz;
                 dist = Math.min(dist, euclideanDistanceSquared(dx, dy, dz));
-                break;
-            } else {
-                final int axis = curr == 2 ? 0 : curr + 1;
-                final int mark = axis << 30;
-                final int left = j + 1;
-                final double delta = (curr == 0 ? tx : curr == 1 ? ty : tz) - nxl[j];
-                final boolean push = delta * delta < dist;
-                if (delta < 0.0) {
-                    if (push) {
-                        stack[i++] = right | mark;
-                    }
-                    j = left;
-                } else {
-                    if (push) {
-                        stack[i++] = left | mark;
-                    }
-                    j = right;
+                if (pending == 0) {
+                    return dist;
                 }
-                curr = axis;
+                final int next = stack[--pending];
+                cursor = next & 0x3FFF_FFFF;
+                axis = next >>> 30;
+                continue;
             }
-        }
-        while (i != 0) {
-            j = stack[--i];
-            final int k = j & 0x3FFF_FFFF;
-            right = nrl[k];
-            if (right == SENTINEL) {
-                final double dx = nxl[k] - tx;
-                final double dy = nyl[k] - ty;
-                final double dz = nzl[k] - tz;
-                dist = Math.min(dist, euclideanDistanceSquared(dx, dy, dz));
-            } else {
-                final int axis = j >>> 30;
-                final int mark = (axis == 2 ? 0 : axis + 1) << 30;
-                final int left = (k + 1) | mark;
-                final double delta = (axis == 0 ? tx : axis == 1 ? ty : tz) - nxl[k];
-                final boolean push = delta * delta < dist;
-                if (delta < 0.0) {
-                    // near = left, far = right, left first
-                    if (push) {
-                        stack[i++] = right | mark;
-                    }
-                    stack[i++] = left;
-                } else {
-                    // near = right, far = left, right first
-                    if (push) {
-                        stack[i++] = left;
-                    }
-                    stack[i++] = right | mark;
-                }
+
+            final int left = cursor + 1;
+            final double delta = (axis == 0 ? tx : axis == 1 ? ty : tz) - nxl[cursor];
+            axis = axis == 2 ? 0 : axis + 1;
+            // Keep only the far branch on the stack. The near branch is visited immediately.
+            if (delta * delta < dist) {
+                final int far = delta < 0.0 ? right : left;
+                stack[pending++] = far | (axis << 30);
             }
+            cursor = delta < 0.0 ? left : right;
         }
-        return dist;
     }
 
     public int nearestIdx(final double tx, final double ty, final double tz, double dist) {
