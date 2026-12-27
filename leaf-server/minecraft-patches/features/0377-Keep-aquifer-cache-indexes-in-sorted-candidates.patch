@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sun, 27 Dec 2026 10:05:39 +0000
+Subject: [PATCH] Keep aquifer cache indexes in sorted candidates
+
+
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index 15398646a1f842d0ffd9065439f90bb5b948043b..0ce48b3afed9fae38d4b6678c2dfcfa1754bccbb 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -96,6 +96,7 @@ public interface Aquifer {
+         private static final int Z_SPACING_SHIFT = 4;
+         private static final int MAX_REASONABLE_DISTANCE_TO_AQUIFER_CENTER = 11;
+         private static final double FLOWING_UPDATE_SIMULARITY = similarity(Mth.square(10), Mth.square(12));
++        private static final int CANDIDATE_DISTANCE_SHIFT = Integer.SIZE + 4;
+         private static final int SAMPLE_OFFSET_X = -5;
+         private static final int SAMPLE_OFFSET_Y = 1;
+         private static final int SAMPLE_OFFSET_Z = -5;
+@@ -228,14 +229,14 @@ public interface Aquifer {
+             final int zAnchor = gridZ(blockZ + SAMPLE_OFFSET_Z);
+             final long[] nearest = this.nearbyAquiferDistances;
+             this.findClosestAquifers(blockX, blockY, blockZ, xAnchor, yAnchor, zAnchor, nearest);
+-            final int distanceSqr1 = (int)(nearest[0] >> 4);
+-            final int distanceSqr2 = (int)(nearest[1] >> 4);
+-            final int distanceSqr3 = (int)(nearest[2] >> 4);
+-            final int distanceSqr4 = (int)(nearest[3] >> 4);
+-            final int closestIndex1 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[0]);
+-            final int closestIndex2 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[1]);
+-            final int closestIndex3 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[2]);
+-            final int closestIndex4 = this.indexFromCandidate(xAnchor, yAnchor, zAnchor, nearest[3]);
++            final int distanceSqr1 = (int)(nearest[0] >>> CANDIDATE_DISTANCE_SHIFT);
++            final int distanceSqr2 = (int)(nearest[1] >>> CANDIDATE_DISTANCE_SHIFT);
++            final int distanceSqr3 = (int)(nearest[2] >>> CANDIDATE_DISTANCE_SHIFT);
++            final int distanceSqr4 = (int)(nearest[3] >>> CANDIDATE_DISTANCE_SHIFT);
++            final int closestIndex1 = (int)nearest[0];
++            final int closestIndex2 = (int)nearest[1];
++            final int closestIndex3 = (int)nearest[2];
++            final int closestIndex4 = (int)nearest[3];
+             // Leaf end - Select nearest aquifers with fixed comparisons
+ 
+             Aquifer.FluidStatus closestStatus1 = this.getAquiferStatus(closestIndex1);
+@@ -306,13 +307,15 @@ public interface Aquifer {
+         // Leaf start - Select nearest aquifers with fixed comparisons
+         private void findClosestAquifers(final int blockX, final int blockY, final int blockZ,
+                                          final int xAnchor, final int yAnchor, final int zAnchor, final long[] nearest) {
++            final int baseIndex = this.getIndex(xAnchor, yAnchor, zAnchor);
++            final int layerStride = this.gridSizeX * this.gridSizeZ;
+             for (int x = 0; x < 2; ++x) {
+                 for (int y = 0; y < 3; ++y) {
+                     for (int z = 0; z < 2; ++z) {
+                         final int gridX = xAnchor + x;
+                         final int gridY = yAnchor + y;
+                         final int gridZ = zAnchor + z;
+-                        final int index = this.getIndex(gridX, gridY, gridZ);
++                        final int index = baseIndex + x + y * layerStride + z * this.gridSizeX;
+                         short packed = this.aquiferPositionCache[index];
+                         if (packed == -1) {
+                             final RandomSource random = this.positionalRandomFactory.at(gridX, gridY, gridZ);
+@@ -325,7 +328,9 @@ public interface Aquifer {
+                         final int dz = fromGridZ(gridZ, packed & 15) - blockZ;
+                         // Vanilla lets later candidates win ties. Sort ties by the reverse of the original traversal order.
+                         final int tieOrder = 11 - (x * 6 + y * 2 + z);
+-                        nearest[y * 4 + x * 2 + z] = ((long)(dx * dx + dy * dy + dz * dz) << 4) | tieOrder;
++                        // Store the cache index below the tie breaker. Distances within these grid cells fit above both.
++                        nearest[y * 4 + x * 2 + z] = ((long)(dx * dx + dy * dy + dz * dz) << CANDIDATE_DISTANCE_SHIFT)
++                            | ((long)tieOrder << Integer.SIZE) | Integer.toUnsignedLong(index);
+                     }
+                 }
+             }
+@@ -338,11 +343,6 @@ public interface Aquifer {
+             mergeClosestFour(nearest, 8);
+         }
+ 
+-        private int indexFromCandidate(final int xAnchor, final int yAnchor, final int zAnchor, final long candidate) {
+-            final int order = 11 - (int)(candidate & 15L);
+-            return this.getIndex(xAnchor + order / 6, yAnchor + order % 6 / 2, zAnchor + (order & 1));
+-        }
+-
+         private static void sortFourCandidates(final long[] candidates, final int offset) {
+             compareAquiferCandidates(candidates, offset, offset + 1);
+             compareAquiferCandidates(candidates, offset + 2, offset + 3);
