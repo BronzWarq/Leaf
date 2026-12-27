@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sun, 27 Dec 2026 11:00:06 +0000
+Subject: [PATCH] Free saturated chunk slots when the result is ready
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 64fad48867f5191adcdb0b6ca0158b7d7cccdb98..2f21d047d2ea249b603386163d0c78d9d7e7fa55 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -18,6 +18,7 @@ import ca.spottedleaf.moonrise.patches.chunk_system.ticket.ChunkSystemTicketType
+ import ca.spottedleaf.moonrise.patches.chunk_system.util.ParallelSearchRadiusIteration;
+ import com.google.gson.JsonObject;
+ import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+ import it.unimi.dsi.fastutil.longs.LongArrayList;
+ import it.unimi.dsi.fastutil.longs.LongComparator;
+@@ -321,9 +322,12 @@ public final class RegionizedPlayerChunkLoader {
+         private static final int PROMOTION = 2;
+         private final int limit;
+         private final int promotionQuota;
+-        private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap loading = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++        private final Long2IntOpenHashMap loading = new Long2IntOpenHashMap();
+         // The sign records the lane chosen by the first requester. Its magnitude is the reference count.
+-        private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap generating = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++        private final Long2IntOpenHashMap generating = new Long2IntOpenHashMap();
++        // Completed requests retain their player references until the loaders advance or cancel them.
++        private final Long2IntOpenHashMap completedLoads = new Long2IntOpenHashMap();
++        private final Long2IntOpenHashMap completedFullChunks = new Long2IntOpenHashMap();
+         // A pending coordinate can be joined once its first request starts, even at the world limit.
+         private long loadAdmissionVersion;
+         private long fullAdmissionVersion;
+@@ -342,9 +346,16 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private boolean beginLoad(final long chunk) {
+             final int existing = this.loading.get(chunk);
+-            if (existing == 0 && this.loading.size() >= this.limit) {
+-                ++this.blocked;
+-                return false;
++            if (existing == 0) {
++                final int completed = this.completedLoads.get(chunk);
++                if (completed != 0) {
++                    this.completedLoads.put(chunk, completed + 1);
++                    return true;
++                }
++                if (this.loading.size() >= this.limit) {
++                    ++this.blocked;
++                    return false;
++                }
+             }
+             this.loading.put(chunk, existing + 1);
+             if (existing == 0) {
+@@ -360,6 +371,11 @@ public final class RegionizedPlayerChunkLoader {
+                 this.generating.put(chunk, existing + Integer.signum(existing));
+                 return true;
+             }
++            final int completed = this.completedFullChunks.get(chunk);
++            if (completed != 0) {
++                this.completedFullChunks.put(chunk, completed + Integer.signum(completed));
++                return true;
++            }
+ 
+             this.requestedLanes |= generate ? GENERATION : PROMOTION;
+             final int total = this.generating.size();
+@@ -385,6 +401,13 @@ public final class RegionizedPlayerChunkLoader {
+             final var requests = generation ? this.generating : this.loading;
+             final int existing = requests.get(chunk);
+             if (existing == 0) {
++                final var completed = generation ? this.completedFullChunks : this.completedLoads;
++                final int references = completed.get(chunk);
++                if (references == 1 || references == -1) {
++                    completed.remove(chunk);
++                } else if (references != 0) {
++                    completed.put(chunk, references - Integer.signum(references));
++                }
+                 return;
+             }
+             if (existing == 1 || existing == -1) {
+@@ -402,6 +425,37 @@ public final class RegionizedPlayerChunkLoader {
+             }
+         }
+ 
++        private void freeCompletedSlots(final ChunkSystemLevel world) {
++            // A saturated stage need not wait for every player's budgeted queue to observe its result.
++            if (this.loading.size() >= this.limit) {
++                for (var iterator = this.loading.long2IntEntrySet().fastIterator(); iterator.hasNext();) {
++                    final var entry = iterator.next();
++                    final long chunk = entry.getLongKey();
++                    if (world.moonrise$getAnyChunkIfLoaded(CoordinateUtils.getChunkX(chunk), CoordinateUtils.getChunkZ(chunk)) != null) {
++                        this.completedLoads.put(chunk, entry.getIntValue());
++                        iterator.remove();
++                        ++this.loadAdmissionVersion;
++                    }
++                }
++            }
++            if (this.generating.size() >= this.limit - this.promotionQuota
++                || (this.promotionQuota != 0 && this.promotions >= this.promotionQuota)) {
++                for (var iterator = this.generating.long2IntEntrySet().fastIterator(); iterator.hasNext();) {
++                    final var entry = iterator.next();
++                    final long chunk = entry.getLongKey();
++                    if (world.moonrise$getFullChunkIfLoaded(CoordinateUtils.getChunkX(chunk), CoordinateUtils.getChunkZ(chunk)) != null) {
++                        final int references = entry.getIntValue();
++                        this.completedFullChunks.put(chunk, references);
++                        iterator.remove();
++                        if (references < 0) {
++                            --this.promotions;
++                        }
++                        ++this.fullAdmissionVersion;
++                    }
++                }
++            }
++        }
++
+         private void finishTick() {
+             org.dreeam.leaf.util.HighScaleMetricsRegistry.recordChunkAdmission(this.loadPeak, this.generationPeak, this.blocked, this.sharedLoadsBehindBlockedHead);
+             this.loadPeak = this.loading.size();
+@@ -418,6 +472,9 @@ public final class RegionizedPlayerChunkLoader {
+         TickThread.ensureTickThread("Cannot tick player chunk loader async");
+         // Leaf start - Budget player chunk queues
+         final long currTime = System.nanoTime();
++        if (this.worldRequests != null) {
++            this.worldRequests.freeCompletedSlots((ChunkSystemLevel)this.world);
++        }
+         final ServerPlayer[] players = this.world.players().toArray(EMPTY_PLAYERS);
+         final long budgetNanos = org.dreeam.leaf.config.modules.async.AsyncHighScaleProfile.chunkQueueBudgetNanos;
+         int index = (budgetNanos > 0L || this.worldRequests != null) && this.nextQueuePlayer < players.length ? this.nextQueuePlayer : 0;
