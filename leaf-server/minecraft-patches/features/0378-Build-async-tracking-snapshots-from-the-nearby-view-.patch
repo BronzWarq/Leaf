@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sun, 27 Dec 2026 13:10:10 +0000
+Subject: [PATCH] Build async tracking snapshots from the nearby view list
+
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 9fda5a54cc58eb3792c23f3795bfdaa2a92bda16..e25c7003ccc4c0f9ebbb74cf9248404296c34f87 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -14,7 +14,9 @@ import net.minecraft.core.BlockPos;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.server.level.ServerPlayer;
+ import net.minecraft.world.level.ChunkPos;
++import org.jspecify.annotations.Nullable;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ 
+ public final class NearbyPlayers {
+ 
+@@ -162,6 +164,7 @@ public final class NearbyPlayers {
+             if (tickPlayers != null) {
+                 final ReferenceList<ServerPlayer> viewPlayers = tickPlayers.copy();
+                 chunk.players[VIEW_INDEX] = viewPlayers;
++                chunk.retargetTrackingViewers(viewPlayers);
+                 ++chunk.nonEmptyLists;
+                 this.directByChunk[VIEW_INDEX].put(chunk.chunkKey, viewPlayers);
+             }
+@@ -264,8 +267,9 @@ public final class NearbyPlayers {
+         private int nonEmptyLists;
+         private long updateCount;
+ 
+-        private final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<ServerPlayer> playersTracking = org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled ? new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(1) : null; // Leaf - Multithreaded tracker
+-        private long trackingMembershipVersion; // Guarded by playersTracking
++        private final Object trackingLock = org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled ? new Object() : null; // Leaf - Multithreaded tracker
++        private @Nullable ReferenceList<ServerPlayer> trackingViewers; // The view list and its version are guarded by trackingLock.
++        private long trackingMembershipVersion;
+         private volatile TrackingPlayersSnapshot trackingPlayersSnapshot;
+         public TrackedChunk(final long chunkKey, final NearbyPlayers nearbyPlayers) {
+             this.chunkKey = chunkKey;
+@@ -288,11 +292,11 @@ public final class NearbyPlayers {
+             private final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<ServerPlayer> membership;
+             private volatile boolean[] chunkDelivery;
+ 
+-            private TrackingPlayersSnapshot(final long version, final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<ServerPlayer> source) {
++            private TrackingPlayersSnapshot(final long version, final @Nullable ReferenceList<ServerPlayer> source) {
+                 this.version = version;
+-                this.players = source.toArray(EMPTY_PLAYERS_ARRAY);
++                this.players = source == null ? EMPTY_PLAYERS_ARRAY : Arrays.copyOf(source.getRawDataUnchecked(), source.size());
+                 // Small lists are cheap to scan. Dense chunks use a read-only identity set.
+-                this.membership = this.players.length > 8 ? source.clone() : null;
++                this.membership = this.players.length > 8 ? new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(this.players) : null;
+             }
+ 
+             public long version() {
+@@ -316,16 +320,25 @@ public final class NearbyPlayers {
+             }
+         }
+ 
++        private void retargetTrackingViewers(final ReferenceList<ServerPlayer> viewPlayers) {
++            if (this.trackingLock != null) {
++                synchronized (this.trackingLock) {
++                    // The view-distance split copies the same members in the same order.
++                    this.trackingViewers = viewPlayers;
++                }
++            }
++        }
++
+         // All tracker workers scanning this chunk share one read-only snapshot per membership change.
+-        public TrackingPlayersSnapshot getTrackingPlayersSnapshot() {
++        public @Nullable TrackingPlayersSnapshot getTrackingPlayersSnapshot() {
+             final TrackingPlayersSnapshot snapshot = this.trackingPlayersSnapshot;
+-            if (snapshot != null) {
++            if (snapshot != null || this.trackingLock == null) {
+                 return snapshot;
+             }
+-            synchronized (this.playersTracking) {
++            synchronized (this.trackingLock) {
+                 if (this.trackingPlayersSnapshot == null) {
+                     this.trackingPlayersSnapshot = new TrackingPlayersSnapshot(
+-                        this.trackingMembershipVersion | 0x1000000000000000L, this.playersTracking
++                        this.trackingMembershipVersion | 0x1000000000000000L, this.trackingViewers
+                     );
+                 }
+                 return this.trackingPlayersSnapshot;
+@@ -340,7 +353,7 @@ public final class NearbyPlayers {
+             if (cached != null) {
+                 return cached;
+             }
+-            synchronized (this.playersTracking) {
++            synchronized (this.trackingLock) {
+                 if (this.trackingPlayersSnapshot != snapshot) {
+                     return null;
+                 }
+@@ -359,10 +372,10 @@ public final class NearbyPlayers {
+         }
+ 
+         public void invalidateTrackingChunkDelivery() {
+-            if (this.playersTracking == null) {
++            if (this.trackingLock == null) {
+                 return;
+             }
+-            synchronized (this.playersTracking) {
++            synchronized (this.trackingLock) {
+                 final TrackingPlayersSnapshot snapshot = this.trackingPlayersSnapshot;
+                 if (snapshot != null) {
+                     snapshot.chunkDelivery = null;
+@@ -384,26 +397,32 @@ public final class NearbyPlayers {
+ 
+             final int idx = type.ordinal();
+             // Leaf start - Multithreaded tracker
+-            if (this.playersTracking != null && idx == this.nearbyPlayers.indexFor(NearbyMapType.VIEW_DISTANCE)) {
+-                synchronized (this.playersTracking) {
+-                    this.playersTracking.add(player);
++            if (this.trackingLock != null && idx == this.nearbyPlayers.indexFor(NearbyMapType.VIEW_DISTANCE)) {
++                synchronized (this.trackingLock) {
++                    this.trackingViewers = this.addToList(player, idx);
+                     ++this.trackingMembershipVersion;
+                     this.trackingPlayersSnapshot = null;
+                 }
++            } else {
++                this.addToList(player, idx);
+             }
+             // Leaf end - Multithreaded tracker
++        }
++
++        private ReferenceList<ServerPlayer> addToList(final ServerPlayer player, final int idx) {
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+             if (list == null) {
+                 ++this.nonEmptyLists;
+                 final ReferenceList<ServerPlayer> players = (this.players[idx] = this.nearbyPlayers.playerIndexPool.acquire(EMPTY_PLAYERS_ARRAY)); // Leaf - Reuse detached nearby-player indexes
+                 this.nearbyPlayers.directByChunk[idx].put(this.chunkKey, players);
+                 players.add(player);
+-                return;
++                return players;
+             }
+ 
+             if (!list.add(player)) {
+                 throw new IllegalStateException("Already contains player " + player);
+             }
++            return list;
+         }
+ 
+         public void removePlayer(final ServerPlayer player, final NearbyMapType type) {
+@@ -411,14 +430,19 @@ public final class NearbyPlayers {
+ 
+             final int idx = type.ordinal();
+             // Leaf start - Multithreaded tracker
+-            if (this.playersTracking != null && idx == this.nearbyPlayers.indexFor(NearbyMapType.VIEW_DISTANCE)) {
+-                synchronized (this.playersTracking) {
+-                    this.playersTracking.remove(player);
++            if (this.trackingLock != null && idx == this.nearbyPlayers.indexFor(NearbyMapType.VIEW_DISTANCE)) {
++                synchronized (this.trackingLock) {
++                    this.trackingViewers = this.removeFromList(player, idx);
+                     ++this.trackingMembershipVersion;
+                     this.trackingPlayersSnapshot = null;
+                 }
++            } else {
++                this.removeFromList(player, idx);
+             }
+             // Leaf end - Multithreaded tracker
++        }
++
++        private @Nullable ReferenceList<ServerPlayer> removeFromList(final ServerPlayer player, final int idx) {
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+             if (list == null) {
+                 throw new IllegalStateException("Does not contain player " + player);
+@@ -433,7 +457,9 @@ public final class NearbyPlayers {
+                 this.nearbyPlayers.directByChunk[idx].remove(this.chunkKey);
+                 --this.nonEmptyLists;
+                 this.nearbyPlayers.playerIndexPool.releaseEmpty(list); // Leaf - Reuse detached nearby-player indexes
++                return null;
+             }
++            return list;
+         }
+     }
+ 

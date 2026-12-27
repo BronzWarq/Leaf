@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=A8=D0=BE=D0=BB=D0=BE=D0=BC=D0=BE=D0=BD?=
+ <bronzways@gmail.com>
+Date: Sun, 27 Dec 2026 13:10:11 +0000
+Subject: [PATCH] Reduce repeated work in elytra and equipment ticks
+
+
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index e1a8bed3e9489ea579fc10e9c2f45e77b2521b7c..687df7bf52102ebae7f39d60e7c6ee554411c56e 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3328,11 +3328,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         } else {
+             Vec3 lastMovement = this.getDeltaMovement();
+             double lastSpeed = lastMovement.horizontalDistance();
+-            this.setDeltaMovement(this.updateFallFlyingMovement(lastMovement));
++            this.setDeltaMovement(this.updateFallFlyingMovement(lastMovement, lastSpeed)); // Leaf - Reuse the horizontal speed
+             this.move(MoverType.SELF, this.getDeltaMovement());
+             if (!this.level().isClientSide()) {
+-                double newSpeed = this.getDeltaMovement().horizontalDistance();
+-                this.handleFallFlyingCollisions(lastSpeed, newSpeed);
++                this.handleFallFlyingCollisions(lastSpeed); // Leaf - Only calculate post-move speed for collisions
+             }
+         }
+     }
+@@ -3344,36 +3343,42 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         } // Paper
+     }
+ 
+-    private Vec3 updateFallFlyingMovement(Vec3 movement) {
++    private Vec3 updateFallFlyingMovement(final Vec3 movement, final double moveHorLength) {
+         Vec3 lookAngle = this.getLookAngle();
+         float leanAngle = this.getXRot() * Mth.DEG_TO_RAD;
+         double lookHorLength = Math.sqrt(lookAngle.x * lookAngle.x + lookAngle.z * lookAngle.z);
+-        double moveHorLength = movement.horizontalDistance();
+         double gravity = this.getEffectiveGravity();
+         double liftForce = Mth.square(Math.cos(leanAngle));
+-        movement = movement.add(0.0, gravity * (-1.0 + liftForce * 0.75), 0.0);
+-        if (movement.y < 0.0 && lookHorLength > 0.0) {
+-            double convert = movement.y * -0.1 * liftForce;
+-            movement = movement.add(lookAngle.x * convert / lookHorLength, convert, lookAngle.z * convert / lookHorLength);
++        // Leaf - Preserve the order of the vector additions without allocating the intermediate vectors.
++        double x = movement.x + 0.0;
++        double y = movement.y + gravity * (-1.0 + liftForce * 0.75);
++        double z = movement.z + 0.0;
++        if (y < 0.0 && lookHorLength > 0.0) {
++            double convert = y * -0.1 * liftForce;
++            x += lookAngle.x * convert / lookHorLength;
++            y += convert;
++            z += lookAngle.z * convert / lookHorLength;
+         }
+ 
+         if (leanAngle < 0.0F && lookHorLength > 0.0) {
+             double convert = moveHorLength * -Mth.sin(leanAngle) * 0.04;
+-            movement = movement.add(-lookAngle.x * convert / lookHorLength, convert * 3.2, -lookAngle.z * convert / lookHorLength);
++            x += -lookAngle.x * convert / lookHorLength;
++            y += convert * 3.2;
++            z += -lookAngle.z * convert / lookHorLength;
+         }
+ 
+         if (lookHorLength > 0.0) {
+-            movement = movement.add(
+-                (lookAngle.x / lookHorLength * moveHorLength - movement.x) * 0.1, 0.0, (lookAngle.z / lookHorLength * moveHorLength - movement.z) * 0.1
+-            );
++            x += (lookAngle.x / lookHorLength * moveHorLength - x) * 0.1;
++            y += 0.0;
++            z += (lookAngle.z / lookHorLength * moveHorLength - z) * 0.1;
+         }
+ 
+-        return movement.multiply(0.99F, 0.98F, 0.99F);
++        return new Vec3(x * 0.99F, y * 0.98F, z * 0.99F);
+     }
+ 
+-    private void handleFallFlyingCollisions(final double moveHorLength, final double newMoveHorLength) {
++    private void handleFallFlyingCollisions(final double moveHorLength) {
+         if (this.horizontalCollision) {
+-            double diff = moveHorLength - newMoveHorLength;
++            double diff = moveHorLength - this.getDeltaMovement().horizontalDistance(); // Leaf - Only calculate post-move speed for collisions
+             float dmg = (float)(diff * 10.0 - 3.0);
+             if (dmg > 0.0F) {
+                 this.playSound(this.getFallDamageSound((int)dmg), 1.0F, 1.0F);
+@@ -4025,8 +4030,18 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             if (checkFallFlyTicks % 10 == 0) {
+                 int freeFallInterval = checkFallFlyTicks / 10;
+                 if (freeFallInterval % 2 == 0) {
+-                    List<EquipmentSlot> slotsWithGliders = EquipmentSlot.VALUES.stream().filter(slot -> canGlideUsing(this.getItemBySlot(slot), slot)).toList();
+-                    EquipmentSlot slotToDamage = Util.getRandom(slotsWithGliders, this.random);
++                    // Leaf start - Select the same glider from slot order without allocating a list.
++                    int slotsWithGliders = 0;
++                    for (EquipmentSlot slot : EquipmentSlot.VALUES_ARRAY) {
++                        if (canGlideUsing(this.getItemBySlot(slot), slot)) {
++                            slotsWithGliders |= 1 << slot.ordinal();
++                        }
++                    }
++                    for (int skip = this.random.nextInt(Integer.bitCount(slotsWithGliders)); skip > 0; --skip) {
++                        slotsWithGliders &= slotsWithGliders - 1;
++                    }
++                    EquipmentSlot slotToDamage = EquipmentSlot.VALUES_ARRAY[Integer.numberOfTrailingZeros(slotsWithGliders)];
++                    // Leaf end - Select the same glider from slot order without allocating a list.
+                     // Purpur start - Implement elytra settings
+                     int damage = level().purpurConfig.elytraDamagePerSecond;
+                     if (level().purpurConfig.elytraDamageMultiplyBySpeed > 0) {
+@@ -4046,8 +4061,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     public boolean canGlide() {
+         if (!this.onGround() && !this.isPassenger() && !this.hasEffect(MobEffects.LEVITATION)) {
++            if (canGlideUsing(this.getItemBySlot(EquipmentSlot.CHEST), EquipmentSlot.CHEST)) { // Leaf - Check the usual elytra slot first
++                return true;
++            }
+             for (EquipmentSlot slot : EquipmentSlot.VALUES_ARRAY) { // Gale - JettPack - reduce array allocations
+-                if (canGlideUsing(this.getItemBySlot(slot), slot)) {
++                if (slot != EquipmentSlot.CHEST && canGlideUsing(this.getItemBySlot(slot), slot)) {
+                     return true;
+                 }
+             }
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index e49adb92129b26937c6ae02309798825e2ead43c..e29286c2d3f75e1fb7b6cb97eecaacfe0672b6e4 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -391,9 +391,11 @@ public abstract class Player extends Avatar implements ContainerUser {
+     private boolean isEquipped(final Item item) {
+         for (EquipmentSlot slot : EquipmentSlot.VALUES_ARRAY) { // Gale - JettPack - reduce array allocations
+             ItemStack itemStack = this.getItemBySlot(slot);
+-            Equippable equippable = itemStack.get(DataComponents.EQUIPPABLE);
+-            if (itemStack.is(item) && equippable != null && equippable.slot() == slot) {
+-                return true;
++            if (itemStack.is(item)) { // Leaf - Only read the equipment component for matching items
++                Equippable equippable = itemStack.get(DataComponents.EQUIPPABLE);
++                if (equippable != null && equippable.slot() == slot) {
++                    return true;
++                }
+             }
+         }
+ 
+diff --git a/net/minecraft/world/item/ItemStack.java b/net/minecraft/world/item/ItemStack.java
+index f9a0e3fee0b234c9ef9fdcba35a0b64389d01e4b..a07c02076fed526d1cc1fc2f1ca9ebc9d2eae5b4 100644
+--- a/net/minecraft/world/item/ItemStack.java
++++ b/net/minecraft/world/item/ItemStack.java
+@@ -641,7 +641,13 @@ public final class ItemStack implements DataComponentHolder, ItemInstance, net.c
+     }
+ 
+     public boolean nextDamageWillBreak() {
+-        return this.isDamageableItem() && this.getDamageValue() >= this.getMaxDamage() - 1;
++        // Leaf - Read each durability component once during glider and tool checks.
++        final Integer maximumDamage = this.get(DataComponents.MAX_DAMAGE);
++        if (maximumDamage == null || this.has(DataComponents.UNBREAKABLE)) {
++            return false;
++        }
++        final Integer damage = this.get(DataComponents.DAMAGE);
++        return damage != null && Mth.clamp(damage, 0, maximumDamage) >= maximumDamage - 1;
+     }
+ 
+     public void hurtAndBreak(final int amount, final ServerLevel level, final @Nullable LivingEntity player, final Consumer<ItemStack> onBreak) { // Paper - Add EntityDamageItemEvent
